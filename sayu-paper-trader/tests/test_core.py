@@ -17,7 +17,7 @@ from unittest import mock
 _TMP = tempfile.mkdtemp(prefix="sayu-paper-test-")
 os.environ["SAYU_PAPER_DB"] = os.path.join(_TMP, "test.db")
 
-from papertrader import ledger, macro, plan_revision, proposal, rules  # noqa: E402
+from papertrader import backfill, ledger, macro, plan_revision, proposal, rules  # noqa: E402
 from papertrader.calendar import session_state  # noqa: E402
 from papertrader.config import TZ  # noqa: E402
 from papertrader.indicators import compute  # noqa: E402
@@ -889,6 +889,120 @@ class AutoTrailTests(unittest.TestCase):
                 switches.set_agent_trading(False)
         self.assertTrue(first[0]["result"]["applied"])
         self.assertEqual(second[0]["result"]["blocked_by"], "cooldown")
+
+
+
+class BackfillTests(unittest.TestCase):
+    """补记漏跑交易日的止损/止盈。"""
+
+    def _account(self, name: str) -> tuple[dict, dict]:
+        from papertrader.plan import validate_plan
+
+        account = ledger.create_account(name, cash=200_000)
+        raw = {
+            "plan_id": f"bf-{name}",
+            "name": "补记测试计划",
+            "account": name,
+            "macro": {"regime": "中性", "note": "测试用宏观依据八字以上"},
+            "risk": {"max_total_exposure_pct": 0.6, "max_single_pct": 0.15,
+                     "max_positions": 8, "min_cash_pct": 0.1, "max_daily_trades": 12},
+            "entry": {"stop_pct": -0.06, "take_pct": 0.12},
+            "universe": [{"code": "600887", "name": "伊利股份", "thesis": "测试"}],
+        }
+        ledger.save_plan(account["id"], validate_plan(raw))
+        ledger.record_fill(
+            account_id=account["id"], code="600887", name="伊利股份", side="buy",
+            price=30.0, qty=1000, reason="测试",
+            snapshot={"plan_stop_price": 28.2, "plan_stop_pct": -0.06,
+                      "plan_take_price": 33.6, "plan_thesis": "测试"},
+            trade_date="2026-11-19", executed_at=datetime(2026, 11, 19, 10, 0, tzinfo=TZ),
+        )
+        return account, ledger.get_position(account["id"], "600887")
+
+    def _market(self, bars):
+        class _M:
+            def kline(self, code: str, klt: int = 101, limit: int = 60):
+                return bars
+        return _M()
+
+    @staticmethod
+    def _bar(day: str, *, open_: float, high: float, low: float, close: float) -> Bar:
+        return Bar(date=day, open=open_, close=close, high=high, low=low,
+                   volume=1_000_000, amount=close * 1_000_000, pct_chg=0.0, turnover=1.0)
+
+    def test_missing_days_excludes_today(self) -> None:
+        account, _ = self._account(f"补记盘-缺日-{self._testMethodName}")
+        days = backfill.missing_days(account["id"])
+        today = datetime.now(TZ).date().isoformat()
+        self.assertNotIn(today, days)
+
+    def test_scan_detects_stop_breach(self) -> None:
+        account, _ = self._account(f"补记盘-止损-{self._testMethodName}")
+        bars = [
+            self._bar("2026-11-19", open_=30.0, high=30.5, low=29.8, close=30.2),
+            self._bar("2026-11-27", open_=29.0, high=29.2, low=27.5, close=27.8),
+        ]
+        props = backfill.scan(account["name"], ["2026-11-27"], market=self._market(bars))
+        self.assertEqual(len(props), 1, props)
+        self.assertEqual(props[0]["action"], "sell")
+        self.assertEqual(props[0]["trigger"], "stop_price")
+        self.assertEqual(props[0]["qty"], 1000)
+        # 开盘 29.0 未跳空穿越 28.2，按止损价成交
+        self.assertAlmostEqual(props[0]["price"], 28.2, places=3)
+
+    def test_scan_gap_down_uses_open_price(self) -> None:
+        account, _ = self._account(f"补记盘-跳空-{self._testMethodName}")
+        bars = [
+            self._bar("2026-11-19", open_=30.0, high=30.5, low=29.8, close=30.2),
+            self._bar("2026-11-27", open_=27.0, high=27.4, low=26.5, close=26.9),
+        ]
+        props = backfill.scan(account["name"], ["2026-11-27"], market=self._market(bars))
+        self.assertEqual(len(props), 1, props)
+        # 跳空低开：成交价按开盘 27.0（比止损 28.2 更差）
+        self.assertAlmostEqual(props[0]["price"], 27.0, places=3)
+
+    def test_scan_detects_take_hit(self) -> None:
+        account, _ = self._account(f"补记盘-止盈-{self._testMethodName}")
+        bars = [
+            self._bar("2026-11-19", open_=30.0, high=30.5, low=29.8, close=30.2),
+            self._bar("2026-11-27", open_=31.0, high=34.0, low=30.9, close=33.8),
+        ]
+        props = backfill.scan(account["name"], ["2026-11-27"], market=self._market(bars))
+        self.assertEqual(len(props), 1, props)
+        self.assertEqual(props[0]["trigger"], "take_price")
+        self.assertAlmostEqual(props[0]["price"], 33.6, places=3)
+
+    def test_scan_ignores_quiet_day(self) -> None:
+        account, _ = self._account(f"补记盘-平静-{self._testMethodName}")
+        bars = [
+            self._bar("2026-11-19", open_=30.0, high=30.5, low=29.8, close=30.2),
+            self._bar("2026-11-27", open_=30.0, high=30.6, low=29.5, close=30.1),
+        ]
+        props = backfill.scan(account["name"], ["2026-11-27"], market=self._market(bars))
+        self.assertEqual(props, [])
+
+    def test_apply_writes_trade_with_backfill_source(self) -> None:
+        account, _ = self._account(f"补记盘-落库-{self._testMethodName}")
+        bars = [
+            self._bar("2026-11-19", open_=30.0, high=30.5, low=29.8, close=30.2),
+            self._bar("2026-11-27", open_=29.0, high=29.2, low=27.5, close=27.8),
+        ]
+        props = backfill.scan(account["name"], ["2026-11-27"], market=self._market(bars))
+        results = backfill.apply_backfill(account["name"], props)
+        self.assertEqual(len(results), 1, results)
+        self.assertTrue(results[0]["applied"], results[0])
+        trades = ledger.recent_trades(account["id"], 10)
+        self.assertEqual(len(trades), 2)  # 买入 + 补记卖出
+        sell = [t for t in trades if t["side"] == "sell"][0]
+        self.assertEqual(sell["source"], "backfill")
+        self.assertEqual(sell["trade_date"], "2026-11-27")
+        self.assertAlmostEqual(sell["price"], 28.2, places=3)
+        self.assertIsNone(ledger.get_position(account["id"], "600887"))
+
+    def test_apply_skips_non_sell(self) -> None:
+        account, _ = self._account(f"补记盘-跳过-{self._testMethodName}")
+        results = backfill.apply_backfill(account["name"], [{"action": "skip", "code": "600887"}])
+        self.assertEqual(results, [])
 
 
 if __name__ == "__main__":

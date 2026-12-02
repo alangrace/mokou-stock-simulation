@@ -366,6 +366,14 @@ def cmd_tick(args) -> int:
                 pick, res = item["pick"], item["result"]
                 tag = "已写入" if res.get("applied") else "拒绝"
                 print(f"  止损 {tag} {pick['code']} {pick['name']} {pick['old_stop']} → {pick['new_stop']}｜{res['reason']}")
+        from . import backfill as backfill_mod
+
+        missing = backfill_mod.missing_days(int(result.account_id))
+        if missing:
+            print(
+                f"⚠️ 漏跑交易日 {missing}（Harness 未运行）；"
+                f"跑 papertrader.cli backfill 检查是否漏了止损"
+            )
         acc = result.account
         print(
             f"账户: 现金 {acc.get('cash', 0):,.2f} 持仓市值 {acc.get('position_value', 0):,.2f} "
@@ -381,6 +389,41 @@ def cmd_tick(args) -> int:
         print(f"tick: {state.label}，跳过（next_open={state.next_open.isoformat() if state.next_open else '—'}）")
     path = dashboard.build(args.account)
     print(f"dashboard: {path}")
+    return 0
+
+
+def cmd_backfill(args) -> int:
+    """补齐漏跑交易日该发生的止损/止盈；默认 dry-run。"""
+    from . import backfill
+
+    days = [d.strip() for d in (args.days or "").split(",") if d.strip()] or None
+    proposals = backfill.scan(args.account, days)
+    if not proposals:
+        missing = backfill.missing_days(ledger.get_account(args.account)["id"])
+        print(f"回溯检查：漏跑交易日 {missing or '无'}，无需补记的止损/止盈")
+        return 0
+    sells = [p for p in proposals if p.get("action") == "sell"]
+    print(f"回溯检查：发现 {len(sells)} 笔应补记的卖出")
+    for p in proposals:
+        if p.get("action") != "sell":
+            print(f"  skip {p['day']} {p['code']} {p['name']}｜{p['reason']}")
+            continue
+        print(
+            f"  {p['day']} 卖出 {p['code']} {p['name']} {p['qty']} 股 @{p['price']:.3f} "
+            f"（{p['trigger']}，当日 low {p['low']:.3f} / high {p['high']:.3f}）"
+        )
+    if not args.execute:
+        print("（dry-run；加 --execute 才会写入账本）")
+        return 0
+    results = backfill.apply_backfill(args.account, proposals)
+    for item in results:
+        if item.get("applied"):
+            print(f"  已补记 {item['code']} {item['name']} {item['qty']} 股 @{item['price']:.3f} 费用 {item['fee']:.2f}")
+        else:
+            print(f"  失败 {item.get('code')}｜{item.get('error')}")
+    acc = ledger.get_account(args.account)
+    if acc is not None:
+        print(f"账户：现金 {float(acc['cash']):,.2f}")
     return 0
 
 
@@ -539,6 +582,12 @@ def build_parser() -> argparse.ArgumentParser:
     tick.add_argument("--account", default="默认模拟盘")
     tick.add_argument("--plan", default=None)
     tick.set_defaults(func=cmd_tick)
+
+    bf = sub.add_parser("backfill", help="补齐漏跑交易日应发生的止损/止盈（默认 dry-run）")
+    bf.add_argument("--account", default="默认模拟盘")
+    bf.add_argument("--days", default="", help="逗号分隔；省略则自动检测")
+    bf.add_argument("--execute", action="store_true", help="真正写入账本")
+    bf.set_defaults(func=cmd_backfill)
 
     screen = sub.add_parser("screen", help="按计划给候选池打分（不下单）")
     screen.add_argument("--file", required=True)

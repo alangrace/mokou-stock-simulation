@@ -201,6 +201,7 @@ python3.12 -m papertrader.cli run --account 回放盘-20261118 \
 | `papertrader/plan.py` | 计划校验与硬闸 |
 | `papertrader/planner.py` | 规则化决策 |
 | `papertrader/engine.py` | 一轮心跳 |
+| `papertrader/backfill.py` | 漏跑交易日回溯（补记止损/止盈） |
 | `papertrader/report.py` | 文本/Markdown 报告 |
 | `papertrader/cli.py` | 命令行入口 |
 | `papertrader/dashboard.py` | 自包含 HTML 监控页生成 |
@@ -216,6 +217,7 @@ python3.12 -m papertrader.cli run --account 回放盘-20261118 \
 
 - 规则评分只看技术面，事件/财报/舆情维度弱；生产版建议接 LLM planner（保持同样契约）。
 - 按最新价/1 分钟收盘价成交，不模拟排队、滑点、部分成交。
+- 漏跑交易日靠 `backfill` 事后补记卖出：用日 K 高低点判断触发，无法还原盘中真实成交价与顺序；同一天止损止盈都触及按先止损处理。
 - SQLite 单写者，适合单机低频；多盘高并发建议 PostgreSQL。
 - 交易日历是 2026 年静态表；跨年/临时休市需接指数自证或更新表。
 - 目前没有自动对账（幽灵仓/缺仓），长期跑建议补每日对账任务。
@@ -304,6 +306,10 @@ python3.12 -m papertrader.cli agent trade --execute --json '{"action":"sell","co
 python3.12 -m papertrader.cli agent plan-update --json '{"code":"600887","revision_type":"trail_stop","plan_stop_price":31.5,"reason":"浮盈后上移止损"}'
 python3.12 -m papertrader.cli agent plan-update --json '{"code":"600887","revision_type":"take_adjust","plan_take_price":38,"reason":"突破后上调","evidence":"放量站上MA20"}'
 SAYU_AGENT_TRADING=1 python3.12 -m papertrader.cli agent plan-update --execute --json '{"code":"600887","revision_type":"trail_stop","plan_stop_price":31.5,"reason":"浮盈后上移止损"}'
+
+# 漏跑回溯：检查停机期间是否漏了止损/止盈（默认 dry-run）
+python3.12 -m papertrader.cli backfill --account 默认模拟盘
+python3.12 -m papertrader.cli backfill --account 默认模拟盘 --execute   # 确认后写账本
 
 # 决策上下文（--compact 裁到 ~60KB，省 token）
 python3.12 -m papertrader.cli agent context --account 默认模拟盘 --compact
