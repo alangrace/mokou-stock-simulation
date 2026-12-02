@@ -1,9 +1,9 @@
 {
   "repo": "KimigaiiWuyi/SayuStock",
   "branch": "main",
-  "last_seen_sha": "64db0c1492cc3257cb59e414b2c8fc8fcef19afa",
-  "last_seen_date": "2026-11-17T20:14:12Z",
-  "last_checked_at": "2026-11-23T09:02:00+08:00",
+  "last_seen_sha": "25395d3285c6",
+  "last_seen_date": "2026-11-26T07:25:34Z",
+  "last_checked_at": "2026-12-02T08:15:00+08:00",
   "watch_paths": [
     "SayuStock/stock_papertrade",
     "SayuStock/stock_agent",
@@ -16,13 +16,18 @@
     "title": "强化多因子盘入场计划约束",
     "date": "2026-11-19T09:28:25Z",
     "detected_at": "2026-11-20T15:26:00+08:00",
-    "status": "p1a_applied_p1b_pending",
+    "status": "fully_applied",
     "p0_applied_at": "2026-11-20T15:32:00+08:00",
-    "p1a_applied_at": "2026-11-20T15:40:00+08:00"
+    "p1a_applied_at": "2026-11-20T15:40:00+08:00",
+    "p1b_applied_at": "2026-11-23T16:58:00+08:00",
+    "p3_note": "P1b 于 2026-11-26 打开开关后生效（agent trail / auto_trail_stops）"
   },
   "upstream_head": {
-    "sha": "e513b64d6d40a50820a69761e5eebf64496de7a5",
-    "date": "2026-11-19T09:28:25Z",
-    "checked_at": "2026-11-23T09:02:00+08:00"
+    "sha": "25395d3285c6",
+    "date": "2026-11-26T07:25:34Z",
+    "checked_at": "2026-12-02T08:15:00+08:00",
+    "title": "优化多日分时数据覆盖与腾讯源解析，增强东方财富请求重试",
+    "watch_paths_touched": false,
+    "note": "只改行情适配层（intraday/tencent/eastmoney 重试），未触及 papertrade/agent/macro/papertrade_models，对本地策略无影响。"
   }
 }
