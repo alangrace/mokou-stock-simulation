@@ -1005,6 +1005,84 @@ class BackfillTests(unittest.TestCase):
         self.assertEqual(results, [])
 
 
+
+class NotifyTests(unittest.TestCase):
+    """通知通道：失败要留痕，视觉通道失效时要有声音兜底。"""
+
+    def setUp(self) -> None:
+        from papertrader import notify as notify_mod
+
+        self.notify = notify_mod
+        self._orig = dict(os.environ)
+
+    def tearDown(self) -> None:
+        os.environ.clear()
+        os.environ.update(self._orig)
+
+    def test_disabled_by_env(self) -> None:
+        os.environ["SAYU_PAPER_NOTIFY"] = "0"
+        self.assertFalse(self.notify.enabled())
+
+    def test_off_mode(self) -> None:
+        os.environ["SAYU_PAPER_NOTIFY_MODE"] = "off"
+        self.assertFalse(self.notify.enabled())
+
+    def test_log_written_on_failure(self) -> None:
+        from pathlib import Path
+
+        log = Path(self.notify.LOG_PATH)
+        before = log.stat().st_size if log.exists() else 0
+        self.notify._log("unit-test", False, "模拟失败")
+        after = log.stat().st_size if log.exists() else 0
+        self.assertGreater(after, before)
+        self.assertIn("unit-test", log.read_text(encoding="utf-8"))
+
+    def test_clean_strips_macos_noise(self) -> None:
+        raw = (
+            "Keyboard Layouts: duplicate keyboard layout identifier -17410\n"
+            "TISFileInterrogator updateSystemInputSources false\n"
+            "Real error here"
+        )
+        cleaned = self.notify._clean(raw)
+        self.assertIn("Real error here", cleaned)
+        self.assertNotIn("Keyboard Layouts", cleaned)
+
+    def test_auto_falls_back_to_sound_when_toast_fails(self) -> None:
+        """Tk 浮层在上不到屏的环境里 mapped=1 也会返回 True，所以两者都试。"""
+        os.environ.pop("SAYU_PAPER_NOTIFY", None)
+        os.environ["SAYU_PAPER_NOTIFY_MODE"] = "auto"
+        calls = []
+        orig_notifier = self.notify._terminal_notifier
+        orig_toast = self.notify._toast
+        orig_sound = self.notify._sound
+        self.notify._terminal_notifier = lambda *a: calls.append("notifier") or False
+        self.notify._toast = lambda *a: calls.append("toast") or False
+        self.notify._sound = lambda *a: calls.append("sound") or True
+        try:
+            with mock.patch.object(self.notify.sys, "platform", "darwin"):
+                ok = self.notify.send("t", "s", "b")
+        finally:
+            self.notify._terminal_notifier = orig_notifier
+            self.notify._toast = orig_toast
+            self.notify._sound = orig_sound
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["notifier", "toast", "sound"])
+
+    def test_notify_fills_includes_name(self) -> None:
+        captured = {}
+        orig = self.notify.send
+        self.notify.send = lambda title, subtitle, body, **kw: captured.update(body=body) or True
+        try:
+            self.notify.notify_fills(
+                [{"side": "buy", "code": "600276", "name": "恒瑞医药", "qty": 100, "price": 48.38}],
+                "默认模拟盘",
+            )
+        finally:
+            self.notify.send = orig
+        self.assertIn("600276", captured["body"])
+        self.assertIn("恒瑞医药", captured["body"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

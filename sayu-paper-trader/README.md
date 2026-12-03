@@ -252,9 +252,19 @@ macOS 上，只要本轮有成交，交易引擎会自动弹一条 **Notificatio
 - 默认开启；`SAYU_PAPER_NOTIFY=0` 可关闭；
 - 只对实时成交触发，**回放模式不会弹**。
 
-通知优先走 `terminal-notifier`（有独立 bundle id；`brew install terminal-notifier`），若系统拒绝其通知权限，则自动回退为 **Tkinter 右上角浮层**（10 秒自动消失，不阻塞交易）。也可以用 `SAYU_PAPER_NOTIFY_MODE=toast|dialog|notification|auto` 强制通道；非 macOS 或没有图形会话时静默跳过，不影响交易主流程。
+通知优先走 `terminal-notifier`（有独立 bundle id；`brew install terminal-notifier`），失败后回退 **Tkinter 右上角浮层**（10 秒自动消失，不阻塞交易），最后再兜底 **系统提示音 + 语音播报**。
 
-> 本机实测：terminal-notifier 3.1.0 已安装，但 macOS 以 ad-hoc 签名拒绝了它的通知权限（`Notifications are not allowed for this application`），所以当前实际走 **右上角 toast** 通道。
+**每次通道尝试都会写 `logs/notify.log`**（时间 / 通道 / 成功失败 / 失败原因），排查「弹窗没出现」先看这个文件。
+
+| 通道 | 依赖 | 失败怎么办 |
+|---|---|---|
+| terminal-notifier | `brew install terminal-notifier` + 系统通知权限 | 提示「Notifications are turned off」→ 系统设置 > 通知 里允许，或 `tccutil reset UserNotification fr.julienxx.oss.terminal-notifier` |
+| Tkinter toast | 图形会话 | `mapped=1` 但实际不上屏（远程桌面/无 GUI 会话）也会返回成功，所以 auto 模式总配提示音 |
+| 提示音 + 语音 | `afplay` / `say` | 系统自带，几乎不会失败 |
+
+`SAYU_PAPER_NOTIFY_MODE=auto|toast|dialog|notification|sound` 可强制通道；`SAYU_PAPER_NOTIFY=0` 全关；非 macOS 直接跳过，不影响交易主流程。
+
+> 本机实测：terminal-notifier 3.1.0 已安装，但 macOS 以 ad-hoc 签名关掉了它的通知权限（`Notifications are turned off for this application`，ncprefs flags 里 AllowsNotifications 位为 0），所以当前实际走 **toast + 提示音**；toast 在这台机器的当前会话里 `mapped=1 viewable=1` 却截不到，判断为无 GUI 会话或显示器休眠，实际能看到的是声音。
 
 ## 11. 定时任务
 

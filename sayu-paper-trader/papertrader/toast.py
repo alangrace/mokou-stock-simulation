@@ -65,6 +65,25 @@ def main(argv: list[str]) -> int:
     root.update_idletasks()
     root.attributes("-topmost", True)
     root.lift()
+    # 某些环境（远程桌面 / 无 GUI 会话）Tk 会 mapped=1 但实际不上屏。
+    # 把映射状态写进 logs/notify.log，事后能判断浮层到底有没有真的画出来。
+    def _report_state() -> None:
+        try:
+            from .config import LOG_DIR
+            from datetime import datetime
+            from .config import TZ
+
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with (LOG_DIR / "notify.log").open("a", encoding="utf-8") as fh:
+                fh.write(
+                    f"{datetime.now(TZ).isoformat(timespec='seconds')}\ttoast-screen\t"
+                    f"mapped={root.winfo_ismapped()} viewable={root.winfo_viewable()} "
+                    f"xy=({root.winfo_x()},{root.winfo_y()}) wh=({root.winfo_width()},{root.winfo_height()})\n"
+                )
+        except Exception:  # noqa: BLE001 - 诊断失败不影响浮层
+            pass
+
+    root.after(400, _report_state)
     if os.environ.get("SAYU_TOAST_DEBUG"):
         root.after(
             300,
