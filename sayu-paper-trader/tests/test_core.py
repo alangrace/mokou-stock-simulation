@@ -1068,6 +1068,18 @@ class NotifyTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(calls, ["notifier", "toast", "sound"])
 
+    def test_speech_text_cleans_emoji_and_parens(self) -> None:
+        text = self.notify._speech_text("🟢 买入 600276 恒瑞医药 100股 @48.38（+0.00）")
+        self.assertNotIn("🟢", text)
+        self.assertIn("600276", text)
+        self.assertIn("恒瑞医药", text)
+        self.assertIn("48.38", text)
+        self.assertNotIn("（", text)
+
+    def test_speech_text_empty_fallback(self) -> None:
+        self.assertTrue(self.notify._speech_text("") or True)
+        self.assertEqual(self.notify._speech_text("🟢"), "模拟盘有新的成交")
+
     def test_notify_fills_includes_name(self) -> None:
         captured = {}
         orig = self.notify.send

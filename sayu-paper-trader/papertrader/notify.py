@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,24 @@ def _log(channel: str, ok: bool, detail: str = "") -> None:
 
 
 _NOISE = ("Keyboard Layouts", "TISFileInterrogator", "has been replaced by", "duplicate keyboard")
+
+# 语音播报前清掉的符号：emoji、方向箭头、多余标点
+_SPEECH_STRIP = "🟢🔴📈📉●○◆◇■□▲▼△▽—–·•"
+
+
+def _speech_text(body: str, limit: int = 60) -> str:
+    """把通知正文压成一句能听懂的中文。"""
+    cleaned = body
+    for ch in _SPEECH_STRIP:
+        cleaned = cleaned.replace(ch, "")
+    cleaned = cleaned.replace("\n", "，").replace("@", "，价格 ")
+    # 括号里的已实现盈亏念出来没意义，去掉
+    cleaned = re.sub(r"（[^）]*）", "", cleaned)
+    cleaned = re.sub(r"[（）()]", "", cleaned)
+    cleaned = " ".join(cleaned.split())
+    cleaned = re.sub(r"\s*，\s*", "，", cleaned)
+    cleaned = cleaned.strip("， ")
+    return cleaned[:limit] or "模拟盘有新的成交"
 
 
 def _clean(stderr: bytes | str) -> str:
@@ -147,7 +166,11 @@ def _toast(title: str, subtitle: str, body: str, seconds: int = 10) -> bool:
 
 
 def _sound(body: str, seconds: int = 10) -> bool:
-    """视觉通道全挂时至少让你听见：系统提示音 + 语音播报一句话。"""
+    """视觉通道全挂时至少让你听见：系统提示音 + 语音播报。
+
+    播报内容做清洗：去掉 emoji 与换行（say 念 🟢 会念成"绿色圆形"，很怪），
+    只保留「买入 600276 恒瑞医药 100股」这类能听懂的部分。
+    """
     played = False
     try:
         subprocess.run(
@@ -161,8 +184,7 @@ def _sound(body: str, seconds: int = 10) -> bool:
     speak = shutil.which("say")
     if speak:
         try:
-            # say 念中文正文可能很长，截断到一句话
-            speech = body.replace("\n", "，")[:80]
+            speech = _speech_text(body)
             subprocess.Popen([speak, speech], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             spoken = True
         except Exception:  # noqa: BLE001
