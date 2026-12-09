@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -1074,6 +1075,30 @@ class BackfillTests(unittest.TestCase):
         return Bar(date=day, open=open_, close=close, high=high, low=low,
                    volume=1_000_000, amount=close * 1_000_000, pct_chg=0.0, turnover=1.0)
 
+    def test_scan_uses_stop_effective_on_that_day(self) -> None:
+        """止损被上调过时，历史扫描必须用当时的止损，不能用当前值。"""
+        from papertrader import plan_revision
+
+        account, position = self._account(f"补记盘-前视-{self._testMethodName}")
+        account_id = int(account["id"])
+        # 先记一笔 trail_stop：止损 28.2 -> 33.6（对应 600887 的真实情形）
+        result = {
+            "ok": True,
+            "revision_type": "trail_stop",
+            "old_plan": {"plan_stop_price": 28.2, "plan_take_price": 33.6},
+            "new_plan": {"plan_stop_price": 33.6, "plan_take_pct": 0.12,
+                         "plan_take_price": 33.6, "plan_stop_pct": 0.12,
+                         "plan_thesis": "测试", "plan_updated_at": "2026-11-20T10:00:00+08:00",
+                         "plan_rev_count": 1},
+        }
+        plan_revision.apply_revision(account_id, position, result, note="测试上移止损")
+        # 11-19 的 low 29.5 < 33.6（当前值），但 > 28.2（当时值）：不该触发
+        bars = [
+            self._bar("2026-11-19", open_=30.0, high=30.5, low=29.5, close=30.2),
+            self._bar("2026-11-21", open_=34.0, high=34.5, low=33.9, close=34.2),
+        ]
+        props = backfill.scan(account["name"], ["2026-11-19"], market=self._market(bars))
+        self.assertEqual(props, [], f"历史止损是 28.2，29.5 不应触发；实际 {props}")
     def test_missing_days_excludes_today(self) -> None:
         account, _ = self._account(f"补记盘-缺日-{self._testMethodName}")
         days = backfill.missing_days(account["id"])
@@ -1238,6 +1263,143 @@ class NotifyTests(unittest.TestCase):
         self.assertIn("600276", captured["body"])
         self.assertIn("恒瑞医药", captured["body"])
 
+
+
+class MarketFallbackTests(unittest.TestCase):
+    """行情回退链：腾讯双域名 + 新浪日 K 兜底（对应上游 25395d32 的重试思路）。"""
+
+    def setUp(self) -> None:
+        from papertrader import market as market_mod
+
+        self.market = market_mod
+        self.client = market_mod.MarketClient()
+
+    def test_tencent_kline_tries_both_hosts(self) -> None:
+        """web.ifzq 失败后要自动切 ifzq，不能直接抛错。"""
+        from unittest import mock
+
+        payload = {"data": {"sz000333": {"qfqday": [
+            ["2026-12-01", "90.00", "91.00", "92.00", "89.00", "100000"],
+            ["2026-12-02", "91.00", "92.00", "93.00", "90.00", "110000"],
+        ]}}}
+        calls: list[str] = []
+
+        def fake_http(url, encoding="utf-8", timeout=12.0, headers=None):
+            calls.append(url)
+            if "web.ifzq.gtimg.cn" in url:
+                raise OSError("HTTP Error 501")
+            return json.dumps(payload)
+
+        with mock.patch.object(self.market, "_http_text", fake_http):
+            bars = self.client._tencent_kline("000333", 5)
+        self.assertEqual(len(bars), 2)
+        self.assertAlmostEqual(bars[-1].close, 92.0, places=3)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertIn("web.ifzq.gtimg.cn", calls[0])
+        self.assertIn("ifzq.gtimg.cn", calls[1])
+        self.assertNotIn("web.", calls[1].split("//")[1])
+
+    def test_sina_kline_parses_and_scales_volume(self) -> None:
+        """新浪返回 dict 列表、成交量单位是股，要 /100 成手。"""
+        from unittest import mock
+
+        rows = [
+            {"day": "2026-12-01", "open": "90.0", "high": "92.0", "low": "89.0", "close": "91.0", "volume": "10000000"},
+            {"day": "2026-12-02", "open": "91.0", "high": "93.0", "low": "90.0", "close": "92.5", "volume": "12000000"},
+        ]
+
+        def fake_http(url, encoding="utf-8", timeout=12.0, headers=None):
+            return json.dumps(rows)
+
+        with mock.patch.object(self.market, "_http_text", fake_http):
+            bars = self.client._sina_kline("000333", 5)
+        self.assertEqual(len(bars), 2)
+        self.assertAlmostEqual(bars[-1].close, 92.5, places=3)
+        self.assertAlmostEqual(bars[-1].volume, 120000.0, places=1)  # 1200 万股 / 100
+        self.assertAlmostEqual(bars[-1].pct_chg, round((92.5 / 91.0 - 1) * 100, 4), places=3)
+
+    def test_kline_falls_back_tencent_then_sina(self) -> None:
+        """东财失败 -> 腾讯失败 -> 新浪成功，链式回退必须走到最后一级。"""
+        from unittest import mock
+
+        sina_rows = [
+            {"day": f"2026-11-{i:02d}", "open": "10.0", "high": "10.5", "low": "9.8",
+             "close": str(10.0 + i * 0.1), "volume": "5000000"}
+            for i in range(1, 32)
+        ]
+        order: list[str] = []
+
+        def fake_tencent(code, limit):
+            order.append("tencent")
+            raise self.market.MarketError("腾讯全挂")
+
+        def fake_sina(code, limit):
+            order.append("sina")
+            return [
+                self.market.Bar(
+                    date=r["day"], open=float(r["open"]), close=float(r["close"]),
+                    high=float(r["high"]), low=float(r["low"]), volume=float(r["volume"]) / 100.0,
+                    amount=0.0, pct_chg=0.0, turnover=0.0,
+                )
+                for r in sina_rows
+            ]
+
+        with mock.patch.object(self.client, "_em_ok", lambda: False), \
+             mock.patch.object(self.client, "_tencent_kline", fake_tencent), \
+             mock.patch.object(self.client, "_sina_kline", fake_sina):
+            bars = self.client.kline("000333", 101, 180)
+        self.assertEqual(order, ["tencent", "sina"])
+        self.assertEqual(len(bars), 31)
+
+    def test_kline_raises_when_all_sources_fail(self) -> None:
+        """三级全挂要抛 MarketError，且错误信息里带上每一级的原因。"""
+        from unittest import mock
+
+        def boom(code, limit):
+            raise self.market.MarketError(f"挂:{code}")
+
+        with mock.patch.object(self.client, "_em_ok", lambda: False), \
+             mock.patch.object(self.client, "_tencent_kline", boom), \
+             mock.patch.object(self.client, "_sina_kline", boom):
+            with self.assertRaises(self.market.MarketError) as ctx:
+                self.client.kline("000333", 101, 180)
+        msg = str(ctx.exception)
+        self.assertIn("全部源不可达", msg)
+
+    def test_tencent_688_volume_scaled_from_shares(self) -> None:
+        """腾讯对 688 返回「股」，要 /100 换成手；主板不动。"""
+        from unittest import mock
+
+        def run(code: str, symbol: str, vol: str) -> float:
+            payload = {"data": {symbol: {"qfqday": [
+                ["2026-12-01", "10.0", "10.5", "10.8", "9.9", vol],
+            ]}}}
+
+            def fake_http(url, encoding="utf-8", timeout=12.0, headers=None):
+                return json.dumps(payload)
+
+            with mock.patch.object(self.market, "_http_text", fake_http), \
+                 mock.patch.object(self.market, "_tencent_symbol", lambda c: symbol):
+                bars = self.client._tencent_kline(code, 1)
+            return bars[0].volume
+
+        self.assertAlmostEqual(run("688001", "sh688001", "9531204"), 95312.04, places=2)
+        self.assertAlmostEqual(run("600519", "sh600519", "57515"), 57515.0, places=2)
+        self.assertAlmostEqual(run("000333", "sz000333", "287338"), 287338.0, places=2)
+
+    def test_a_share_volume_scale_by_board(self) -> None:
+        """只有 688 开头的科创板按股换算，其余一律手。"""
+        self.assertAlmostEqual(self.market._a_share_volume_scale("688001"), 100.0)
+        self.assertAlmostEqual(self.market._a_share_volume_scale("1.688001"), 100.0)
+        self.assertAlmostEqual(self.market._a_share_volume_scale("600519"), 1.0)
+        self.assertAlmostEqual(self.market._a_share_volume_scale("300750"), 1.0)
+        self.assertAlmostEqual(self.market._a_share_volume_scale("1.000001"), 1.0)
+    def test_sina_kline_empty_raises(self) -> None:
+        from unittest import mock
+
+        with mock.patch.object(self.market, "_http_text", lambda *a, **k: "[]"):
+            with self.assertRaises(self.market.MarketError):
+                self.client._sina_kline("000333", 5)
 
 if __name__ == "__main__":
     unittest.main()

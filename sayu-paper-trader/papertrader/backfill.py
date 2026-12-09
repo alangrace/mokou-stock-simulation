@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
+import json
+
 from . import ledger, rules
 from .calendar import is_trading_day
 from .config import TZ
@@ -78,6 +80,65 @@ def missing_days(account_id: int, until: date | None = None) -> list[str]:
     return out
 
 
+def _plan_at(account_id: int, code: str, day: str, position: dict) -> tuple[float | None, float | None]:
+    """还原 ``day`` 当天生效的止损/止盈（避免用当前值判断历史 K 线）。
+
+    止损会被自动移动止损（trail_stop）上调。若直接拿 position 的当前值去比对
+    历史日 K，就会把「当时还没上移的止损」误判成早已触发——这是典型的前视偏差。
+    修订轨迹完整记录在 decision.snapshot 的 old_plan/new_plan 里，据此回放时间线。
+    """
+    revisions: list[tuple[str, float | None, float | None]] = []
+    with ledger.connect() as conn:
+        rows = conn.execute(
+            "SELECT snapshot FROM decision WHERE account_id = ? AND code = ? "
+            "AND snapshot LIKE '%new_plan%' ORDER BY id",
+            (account_id, code),
+        ).fetchall()
+    first_old: tuple[float | None, float | None] | None = None
+    for row in rows:
+        try:
+            snap = json.loads(row["snapshot"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        new = snap.get("new_plan") or {}
+        old = snap.get("old_plan") or {}
+        if not isinstance(new, dict) or not isinstance(old, dict):
+            continue
+        if first_old is None:
+            first_old = (_num(old.get("plan_stop_price")), _num(old.get("plan_take_price")))
+        effective = str(new.get("plan_updated_at") or "")
+        stop = _num(new.get("plan_stop_price"))
+        take = _num(new.get("plan_take_price"))
+        if effective and stop is not None and take is not None:
+            revisions.append((effective, stop, take))
+    revisions.sort(key=lambda item: item[0])
+    opened = str(position.get("opened_at") or "")
+    timeline: list[tuple[str, float | None, float | None]] = [
+        (opened, first_old[0] if first_old else None, first_old[1] if first_old else None)
+    ]
+    timeline += revisions
+    cutoff = f"{day}T23:59:59"
+    chosen = timeline[0]
+    for entry in timeline:
+        if entry[0] and entry[0] <= cutoff:
+            chosen = entry
+        else:
+            break
+    if chosen[1] is None or chosen[2] is None:
+        # 没有可还原的修订轨迹：退回当前值（老仓补齐前的行为）
+        return _num(position.get("plan_stop_price")), _num(position.get("plan_take_price"))
+    return chosen[1], chosen[2]
+
+
+def _num(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def holdings_at(account_id: int, day: str) -> dict[str, int]:
     """按流水推算 day 开盘前的持仓股数（只看 trade_date < day 的成交）。"""
     with ledger.connect() as conn:
@@ -122,8 +183,9 @@ def scan(account_name: str, days: list[str] | None = None, market: MarketClient 
             position = positions.get(code)
             if position is None or qty <= 0:
                 continue
-            stop = position.get("plan_stop_price")
-            take = position.get("plan_take_price")
+            # 必须用「那一天当时」的止损/止盈，不能用当前值（否则会被后上调的
+            # 移动止损误判成历史触发——前视偏差）
+            stop, take = _plan_at(account_id, code, day, position)
             if stop is None or take is None:
                 continue
             try:

@@ -1,11 +1,22 @@
-"""东方财富行情客户端（仅用标准库）。
+"""A 股行情客户端（仅用标准库）。
 
-复刻 SayuStock 的 ``get_market()`` 最小子集：
-- 实时快照 push2（现价 / 昨收 / 涨跌幅 / 名称）
-- 日 K / 分钟 K push2his
-- 批量快照 ulist.np
+复刻 SayuStock 的 ``get_market()`` 最小子集，按可用性分层回退：
+
+**快照**（现价 / 昨收 / 涨跌幅 / 名称）
+1. 东财 push2 ``stock/get``（单只）与 ``ulist.np``（批量）
+2. 腾讯 ``qt.gtimg.cn``（~ 分隔的文本行）
+
+**日 K**
+1. 东财 push2his
+2. 腾讯 ``appstock/app/fqkline/get``——双域名 web.ifzq / ifzq 依次尝试
+   （``web.ifzq`` 常被 WAF 拦成 HTTP 501，``ifzq`` 通常仍可用）
+3. 新浪 ``CN_MarketDataService.getKLineData``——最后一层兜底
+
+**分钟 K**：仅东财（回放用）。
 
 价格为 ``fltt=2`` 放大后的浮点，避免各股 decimal 不同导致 /100 错误。
+成交量统一为「手」；腾讯对科创板 688 返回的是「股」，用
+``_a_share_volume_scale`` 归一（对应上游 25395d32）。
 """
 
 from __future__ import annotations
@@ -29,8 +40,22 @@ _LIST_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
 _KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 _UT = "fa5fd1943c7b386f172d6893dbfba10b"
 _TENCENT_QUOTE = "https://qt.gtimg.cn/q="
-_TENCENT_KLINE = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+# 腾讯日 K 双域名：web.ifzq 常被 WAF 拦（HTTP 501），ifzq 通常仍可用，两个都要试
+_TENCENT_KLINE_HOSTS = ("web.ifzq.gtimg.cn", "ifzq.gtimg.cn")
+_TENCENT_KLINE_PATH = "/appstock/app/fqkline/get"
 _TENCENT_HEADERS = {"User-Agent": _UA, "Referer": "https://gu.qq.com/"}
+# 新浪日 K 兜底：东财与腾讯都不可用时仍能算指标（成交量单位是股，需 /100 换成手）
+_SINA_KLINE_URL = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+_SINA_HEADERS = {"User-Agent": _UA, "Referer": "https://finance.sina.com.cn"}
+
+
+def _a_share_volume_scale(code: str) -> float:
+    """腾讯 K 线/分时成交量单位：科创板 688 返回「股」，主板/创业板/ETF/指数返回「手」。
+
+    对应上游 25395d32 的 ``_a_share_volume_scale``。本地 Bar.volume 统一用「手」，
+    因此 688 需要 /100，其余保持原值。
+    """
+    return 100.0 if str(code).split(".")[-1].startswith("688") else 1.0
 
 
 def _tencent_symbol(code: str) -> str:
@@ -41,8 +66,13 @@ def _tencent_symbol(code: str) -> str:
     return ("sh" if code.startswith(("6", "9")) else "sz") + code
 
 
-def _http_text(url: str, encoding: str = "utf-8", timeout: float = 12.0) -> str:
-    req = urllib.request.Request(url, headers=_TENCENT_HEADERS)
+def _http_text(
+    url: str,
+    encoding: str = "utf-8",
+    timeout: float = 12.0,
+    headers: dict[str, str] | None = None,
+) -> str:
+    req = urllib.request.Request(url, headers=headers or _TENCENT_HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode(encoding, "replace")
 
@@ -288,7 +318,8 @@ class MarketClient:
                 high=self._f(parts, 33) or price,
                 low=self._f(parts, 34) or price,
                 change_pct=pct,
-                volume=self._f(parts, 36) or self._f(parts, 6),
+                # 688 盘口量是股，其余是手；统一存手（与 Bar.volume 一致）
+                volume=(self._f(parts, 36) or self._f(parts, 6)) / _a_share_volume_scale(code),
                 amount=amount,
                 turnover=self._f(parts, 38) or None,
                 volume_ratio=None,
@@ -297,24 +328,30 @@ class MarketClient:
         return out
 
     def _tencent_kline(self, code: str, limit: int) -> list[Bar]:
+        """腾讯日 K。web.ifzq 与 ifzq 两个域名轮询：前者常被 WAF 拦，后者通常可用。"""
         symbol = _tencent_symbol(code)
-        url = f"{_TENCENT_KLINE}?param={symbol},day,,,{limit},qfq"
-        try:
-            text = _http_text(url, encoding="utf-8")
-            payload = json.loads(text)
-        except Exception as exc:  # noqa: BLE001
-            raise MarketError(f"腾讯 K 线不可达: {type(exc).__name__}: {exc}") from exc
-        data = payload.get("data")
-        node = data.get(symbol) if isinstance(data, dict) else None
-        rows = None
-        if isinstance(node, dict):
-            for key in ("qfqday", "day", "hfqday"):
-                candidate = node.get(key)
-                if isinstance(candidate, list) and candidate:
-                    rows = candidate
-                    break
+        rows: list | None = None
+        errors: list[str] = []
+        for host in _TENCENT_KLINE_HOSTS:
+            url = f"https://{host}{_TENCENT_KLINE_PATH}?param={symbol},day,,,{limit},qfq"
+            try:
+                payload = json.loads(_http_text(url, encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001 - 外部 HTTP 统一转市场错误
+                errors.append(f"{host}: {type(exc).__name__}")
+                continue
+            data = payload.get("data")
+            node = data.get(symbol) if isinstance(data, dict) else None
+            if isinstance(node, dict):
+                for key in ("qfqday", "day", "hfqday"):
+                    candidate = node.get(key)
+                    if isinstance(candidate, list) and candidate:
+                        rows = candidate
+                        break
+            if rows:
+                break
+            errors.append(f"{host}: 空数据")
         if not isinstance(rows, list) or not rows:
-            raise MarketError(f"腾讯 K 线为空: {code}")
+            raise MarketError(f"腾讯 K 线不可达（{'；'.join(errors) or '未知'}）: {code}")
         bars: list[Bar] = []
         prev_close: float | None = None
         for row in rows:
@@ -326,7 +363,8 @@ class MarketClient:
                 close_p = float(row[2])
                 high_p = float(row[3])
                 low_p = float(row[4])
-                volume = float(row[5])
+                # 688 腾讯给的是股，其余是手；本地统一存手
+                volume = float(row[5]) / _a_share_volume_scale(code)
             except (TypeError, ValueError):
                 continue
             pct = 0.0
@@ -346,6 +384,61 @@ class MarketClient:
                 )
             )
             prev_close = close_p
+        return bars
+
+    def _sina_kline(self, code: str, limit: int) -> list[Bar]:
+        """新浪日 K 兜底（东财/腾讯都不可用时最后一道）。
+
+        - 返回 ``scale=240`` 日线，成交量单位是**股**，这里 /100 统一成手，
+          与东财/腾讯口径一致（指标只用相对量，不会因此失真）。
+        - 复权口径为不复权，与东财 fqt=1（前复权）略有差异，但 MA/RSI 用相对
+          位置计算，长期序列不参与回测时影响可忽略；回放请用东财分钟线。
+        """
+        symbol = _tencent_symbol(code)  # sh/sz 前缀规则与腾讯一致
+        url = f"{_SINA_KLINE_URL}?symbol={symbol}&scale=240&ma=no&datalen={max(int(limit), 30)}"
+        try:
+            text = _http_text(url, encoding="utf-8", headers=_SINA_HEADERS)
+        except Exception as exc:  # noqa: BLE001 - 外部 HTTP 统一转市场错误
+            raise MarketError(f"新浪 K 线不可达: {type(exc).__name__}: {exc}") from exc
+        try:
+            rows = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise MarketError(f"新浪 K 线解析失败: {exc}") from exc
+        if not isinstance(rows, list) or not rows:
+            raise MarketError(f"新浪 K 线为空: {code}")
+        bars: list[Bar] = []
+        prev_close: float | None = None
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                date_str = str(row["day"])
+                open_p = float(row["open"])
+                close_p = float(row["close"])
+                high_p = float(row["high"])
+                low_p = float(row["low"])
+                volume = float(row["volume"]) / 100.0  # 股 -> 手
+            except (KeyError, TypeError, ValueError):
+                continue
+            pct = 0.0
+            if prev_close and prev_close > 0:
+                pct = round((close_p - prev_close) / prev_close * 100, 4)
+            bars.append(
+                Bar(
+                    date=date_str,
+                    open=open_p,
+                    close=close_p,
+                    high=high_p,
+                    low=low_p,
+                    volume=volume,
+                    amount=0.0,
+                    pct_chg=pct,
+                    turnover=0.0,
+                )
+            )
+            prev_close = close_p
+        if not bars:
+            raise MarketError(f"新浪 K 线解析后为空: {code}")
         return bars
 
     @staticmethod
@@ -387,11 +480,21 @@ class MarketClient:
             except MarketError:
                 self._em_fail()
         if klt != 101:
-            # 腾讯回退目前只实现日 K；分钟线（回放）保持东财
-            raise MarketError(f"东财日 K 不可达，腾讯回退不支持 klt={klt}")
-        bars = self._tencent_kline(code, limit)
-        self._kline_cache[key] = (now, bars)
-        return bars
+            # 回退源只实现日 K；分钟线（回放）保持东财
+            raise MarketError(f"东财日 K 不可达，回退源不支持 klt={klt}")
+        # 回退链：腾讯（双域名）-> 新浪。两个源都失败才报错，宁可慢也要能算指标。
+        errors: list[str] = []
+        for fetch in (self._tencent_kline, self._sina_kline):
+            try:
+                bars = fetch(code, limit)
+            except MarketError as exc:
+                errors.append(str(exc))
+                continue
+            if bars:
+                self._kline_cache[key] = (now, bars)
+                return bars
+            errors.append(f"{fetch.__name__}: 空数据")
+        raise MarketError("日 K 全部源不可达（" + "；".join(errors) + f"）：{code}")
 
     def bar_at(self, code: str, when: datetime) -> Bar | None:
         """回放用：取 ``when`` 当时（或之前最近）的 1 分钟 K 线。"""
