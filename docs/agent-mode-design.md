@@ -200,13 +200,20 @@
     约束：不要直接改数据库；不要改计划档位/仓位上限；不要对真实账户操作。
     最终回复 2-3 行：成交/无成交、账户、拒绝原因摘要。
 
-### 3.3 宏观档位自动切换（已确认）
+### 3.3 宏观档位自动切换（已确认，2026-12-09 已实现）
 
 - Agent 可以自动写 macro_event / macro_snapshot（事实与快照）；
-- P3 起，engine 读取**当日最新** macro_snapshot.regime；若 as_of 是当天且 sources 非空，则用快照档位，否则回退 plan 里的 macro.regime；
-- 防抖：同一交易日最多切换一次；存在 severity >= 4 且 direction=risk_off 的 open 事件时，不得切到“进攻”；
-- 切换必须写 agent_run 和决策 reason，记录依据；数据源不可达时保持上一档；
-- **计划文件本身不自动改**：自动切的是运行时快照，便于回退和审计；要改 plan 文件仍走用户确认。
+- engine 每轮解析**运行时档位**，优先级：
+  1. **当日** macro_snapshot.regime（as_of 是今天且 sources 非空）；
+  2. 实时指数定档：站上 MA20 且 MA20>MA60 → 进攻；跌破 MA20 且 MA20<MA60 → 防御；其余 → 中性；
+  3. 都不可用 → 保持上一轮生效档位，没有记录则回退 plan 里的 macro.regime；
+- 防抖：**收紧（往防御）即时生效**；**放宽（往进攻）同一交易日最多一次**；
+- 高危约束：存在 severity >= 4 且 direction=risk_off 的 open 事件时，不得定“进攻”，降为“中性”；
+- 切换必须写 `agent_run`（status=`regime_switch`）和 `broadcast`，记录依据；数据源不可达时保持上一档；
+- 档位只影响**仓位上限**（进攻 80%/15%、中性 60%/10%、防御 30%/5%）与「防御档只买 defensive」；不改已有持仓的止损止盈；
+- Agent 下单只能比运行时档位更保守，提交更激进的档位由 `macro_regime_loosen` 硬闸拒绝；
+- **计划文件本身不自动改**：自动切的是运行时状态（`regime_state` 表），便于回退和审计；要改 plan 文件仍走用户确认。
+- 实现位置：`papertrader/regime.py`；查看用 `papertrader.cli regime`，强制刷新用 `regime --refresh`。
 
 ---
 

@@ -14,9 +14,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from . import ledger, macro, plan as plan_mod, planner, rules, switches
+from . import ledger, macro, plan as plan_mod, planner, regime as regime_mod, rules, switches
 from .calendar import session_state
-from .engine import MACRO_CAPS, _quote_dict
+from .engine import MACRO_CAPS, _index_context, _quote_dict
 from .market import MarketClient, MarketError
 
 AGENT_MAX_DAILY_TRADES = 3
@@ -183,16 +183,40 @@ def validate(
         )
 
     raw_regime = str(payload.get("macro_regime", "")).strip()
+    # 运行时档位：以引擎最近落库的生效档位为基准；实时指数只用来"收紧"。
+    # 放宽由 engine 按防抖规则统一处理，Agent 下单不能自己放宽，否则能绕过仓位上限。
+    base_info = regime_mod.preview(account_id, plan)
+    runtime_regime = str(base_info["regime"])
+    runtime_reason = base_info.get("reason") or "引擎最近落库的档位"
+    try:
+        index_ctx, _live_regime = _index_context(market, None, False)
+        live_regime = regime_mod.index_regime(index_ctx)
+    except Exception:  # noqa: BLE001 - 行情不可达不阻塞硬闸
+        live_regime = None
+    if live_regime and regime_mod.RANK[live_regime] < regime_mod.RANK[runtime_regime]:
+        runtime_reason = f"实时指数档位 {live_regime} 比生效档位 {runtime_regime} 更保守，即时收紧"
+        runtime_regime = live_regime
+    # 只能比运行时档位更保守，不能更激进
+    if raw_regime in MACRO_CAPS and regime_mod.RANK[raw_regime] > regime_mod.RANK[runtime_regime]:
+        return _block(
+            account_id=account_id, payload=payload, code=code, name=quote.name,
+            side=action, quote=quote,
+            reason=(
+                f"提交档位 {raw_regime} 比实时档位 {runtime_regime} 更激进"
+                f"（{runtime_reason}），拒绝"
+            ),
+            blocked_by="macro_regime_loosen",
+        )
     if action == "buy":
         if raw_regime not in MACRO_CAPS:
             return _block(
                 account_id=account_id, payload=payload, code=code, name=quote.name,
                 side=action, quote=quote, reason="缺少/非法 macro_regime", blocked_by="macro_regime",
             )
-        regime = raw_regime
+        regime = raw_regime if regime_mod.RANK[raw_regime] <= regime_mod.RANK[runtime_regime] else runtime_regime
     else:
-        # 卖出不强制要求宏观档位；缺省时沿用计划档位做仓位上限计算
-        regime = raw_regime if raw_regime in MACRO_CAPS else str(plan["macro"].get("regime", "中性"))
+        # 卖出不强制要求宏观档位；缺省时沿用运行时档位做仓位上限计算
+        regime = raw_regime if raw_regime in MACRO_CAPS else runtime_regime
         if regime not in MACRO_CAPS:
             regime = "中性"
     if action == "buy":

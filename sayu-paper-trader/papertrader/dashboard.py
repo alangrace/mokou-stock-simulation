@@ -343,9 +343,10 @@ def _agent_runs_table(rows: list[dict]) -> str:
     )
 
 
-def _plan_panel(plan: dict | None) -> str:
+def _plan_panel(plan: dict | None, regime_info: dict | None = None) -> str:
     if not plan:
         return '<div class="empty">未加载入场计划</div>'
+    info = regime_info or {}
     p = plan["payload"]
     macro = p["macro"]
     risk = p["risk"]
@@ -366,7 +367,10 @@ def _plan_panel(plan: dict | None) -> str:
     return f"""
     <div class="plan-line">
       <div><b>{_esc(p["name"])}</b>（{_esc(p["plan_id"])}）· 状态 {_esc(plan["status"])}</div>
-      <div>宏观档位：<b>{_esc(macro["regime"])}</b> — {_esc(macro["note"])}</div>
+      <div>计划默认档位：<b>{_esc(macro["regime"])}</b> — {_esc(macro["note"])}</div>
+      <div>本轮生效档位：<b>{_esc(info.get("regime") or macro["regime"])}</b>
+        <span class="hint">计划默认 {_esc(macro["regime"])} · 实时指数 {_esc(info.get("live") or "—")} · 来源 {_esc(info.get("source") or "—")} · 更新 {_esc(info.get("effective_date") or "—")}</span>
+        {f'<div class="hint">{_esc(info.get("reason"))}</div>' if info.get("reason") else ""}</div>
       <div>风险预算：总仓 ≤ {float(risk["max_total_exposure_pct"]):.0%}，单票 ≤ {float(risk["max_single_pct"]):.0%}，
       最多 {int(risk["max_positions"])} 只，最低现金 {float(risk["min_cash_pct"]):.0%}</div>
       <div>入场阈值：score ≥ {float(entry["min_score"]):.2f} · 站上 MA20 · RSI6 {float(entry["min_rsi6"]):.0f}~{float(entry["max_rsi6"]):.0f}
@@ -404,6 +408,20 @@ def build(account_name: str, market=None) -> Path:
         "agent switch --on 已开启：定时 tick 会自动移动止损，Agent 可受控下单"
         if agent_on
         else "agent switch --on 可开启；当前只做规则交易"
+    )
+
+    regime_info = data.get("regime") or {}
+    plan_regime = str((plan_payload.get("macro") or {}).get("regime") or "")
+    if regime_info.get("regime") == "防御":
+        regime_badge_class = "off"
+    elif regime_info.get("regime") == "进攻":
+        regime_badge_class = "on"
+    else:
+        regime_badge_class = ""
+    regime_hint = (
+        f"生效 {regime_info.get('regime')}（计划默认 {plan_regime or '—'}，"
+        f"实时指数 {regime_info.get('live') or '—'}，来源 {regime_info.get('source') or '—'}）："
+        f"总仓 ≤ {float(regime_info.get('cap_total', 0)):.0%}、单票 ≤ {float(regime_info.get('cap_single', 0)):.0%}"
     )
 
     agent_runs = macro.list_agent_runs(limit=40, account_id=int(acc["id"]))
@@ -459,6 +477,7 @@ def build(account_name: str, market=None) -> Path:
         {_esc(acc["name"])} · id={int(acc["id"])} · 策略 {_esc(acc["strategy"])}
         <span class="badge {session_class}">{_esc(session_text)}</span>
         <span class="badge">{_esc(acc["mode"])}</span>
+        <span class="badge {regime_badge_class}" title="{_esc(regime_hint)}">宏观 {_esc(regime_info.get("regime") or "—")}</span>
         <span class="badge {agent_badge_class}" title="agent switch：{_esc(agent_switch_hint)}">{_esc(agent_badge_text)}</span>
       </div>
     </div>
@@ -482,7 +501,10 @@ def build(account_name: str, market=None) -> Path:
         <div>今日成交：<b>{sum(1 for t in data["trades"] if t["executed_at"][:10] == datetime.now(TZ).date().isoformat())}</b> 笔</div>
         <div>今日决策：<b>{len(today_decisions)}</b> 条（含 hold）</div>
         <div>持仓数：<b>{int(view["position_count"])}</b> / {max_positions}</div>
-        <div>当前仓位：<b>{(float(view["position_value"]) / float(view["total_equity"]) * 100) if view["total_equity"] else 0:.1f}%</b></div>
+        <div>当前仓位：<b>{(float(view["position_value"]) / float(view["total_equity"]) * 100) if view["total_equity"] else 0:.1f}%</b>
+          <span class="hint">/ 上限 {regime_info.get("cap_total", 0):.0%}（{_esc(regime_info.get("regime") or "—")}档）</span></div>
+        <div>生效档位：<b>{_esc(regime_info.get("regime") or "—")}</b>
+          <span class="hint">计划默认 {_esc(regime_info.get("plan") or "—")} · 实时指数 {_esc(regime_info.get("live") or "—")} · 来源 {_esc(regime_info.get("source") or "—")}</span></div>
         <div>最近成交：<b>{_esc(data["trades"][0]["executed_at"][5:19]) if data["trades"] else "—"}</b></div>
         <div>最近决策：<b>{_esc(data["decisions"][0]["created_at"][5:19]) if data["decisions"] else "—"}</b></div>
       </div>
@@ -511,7 +533,7 @@ def build(account_name: str, market=None) -> Path:
 
   <div class="panel">
     <h2>入场计划</h2>
-    {_plan_panel(data["plan"])}
+    {_plan_panel(data["plan"], regime_info)}
   </div>
 
   <div class="footer">

@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from . import ledger, notify, planner, rules
+from . import ledger, notify, planner, regime as regime_mod, rules
 from .calendar import SessionState, ensure_tz, session_state
 from .config import TZ
 from .indicators import compute
@@ -21,11 +21,8 @@ from .market import Bar, MarketClient, MarketError, Quote
 from .plan import validate_buy
 
 # 宏观档位是仓位上限：个股逻辑再好也不能越档（复刻原项目三档规则）
-MACRO_CAPS: dict[str, tuple[float, float]] = {
-    "进攻": (0.80, 0.15),
-    "中性": (0.60, 0.10),
-    "防御": (0.30, 0.05),
-}
+# 真实解析逻辑在 regime.py（实时定档 + 防抖）；这里保留常量供旧调用方导入。
+MACRO_CAPS: dict[str, tuple[float, float]] = dict(regime_mod.CAPS)
 
 
 @dataclass
@@ -388,8 +385,16 @@ def run_once(
         sector = sector_of.get(held_code, "")
         if sector:
             held_sectors[sector] = held_sectors.get(sector, 0) + 1
-    macro_regime = str(plan["macro"]["regime"])
-    cap_total, cap_single = MACRO_CAPS.get(macro_regime, (1.0, 1.0))
+    # 档位按实时数据解析（指数 + 当日快照 + 防抖/高危约束），计划档位只做兜底
+    regime_info = regime_mod.resolve(
+        account_id,
+        plan=plan,
+        index_ctx=index_ctx,
+        today=day,
+        persist=execute and not replay,
+    )
+    macro_regime = str(regime_info["regime"])
+    cap_total, cap_single = regime_mod.CAPS.get(macro_regime, (1.0, 1.0))
     eff_total = min(float(risk.get("max_total_exposure_pct", 1.0)), cap_total)
     eff_single = min(float(risk.get("max_single_pct", 1.0)), cap_single)
     equity = float(ledger.get_account_by_id(account_id)["cash"])
@@ -459,7 +464,15 @@ def run_once(
             decide(code=code, name=candidate.get("name"), action="hold", score=score,
                    reason=f"信号达标但{note}", blocked_by="budget")
             continue
-        snapshot = planner.snapshot_for_buy(plan, candidate, ind, quote, qty, score)
+        snapshot = planner.snapshot_for_buy(
+            plan, candidate, ind, quote, qty, score,
+            macro_regime=macro_regime,
+            macro_note=(
+                f"{plan['macro']['note']}｜实时定档：指数 {index_ctx.get('price', '—')}"
+                f" MA20 {index_ctx.get('ma20', '—')} MA60 {index_ctx.get('ma60', '—')}"
+                f" → {regime_info['regime']}（{regime_info['source']}）"
+            ),
+        )
         gate = validate_buy(plan, snapshot)
         if gate:
             decide(code=code, name=candidate.get("name"), action="buy", score=score,
@@ -469,7 +482,7 @@ def run_once(
             decide(code=code, name=candidate.get("name"), action="buy", score=score,
                    reason=(
                        f"{session.label}，入场计划挂起：拟买 {qty} 股 @¥{quote['price']:.2f}；"
-                       f"宏观:{plan['macro']['regime']}｜" + "、".join(reasons[:4])
+                       f"宏观:{macro_regime}｜" + "、".join(reasons[:4])
                    ),
                    blocked_by="market_closed", snapshot=snapshot)
             entries_this_round += 1
@@ -503,7 +516,7 @@ def run_once(
             held_sectors[sector] = held_sectors.get(sector, 0) + 1
         decide(code=code, name=candidate.get("name"), action="buy", score=score,
                reason=(
-                   f"宏观:{plan['macro']['regime']}｜计划入场：{candidate.get('thesis', '')}"
+                   f"宏观:{macro_regime}｜计划入场：{candidate.get('thesis', '')}"
                    f"｜计划止损 {snapshot['plan_stop_pct']:.2%} / 止盈 {snapshot['plan_take_pct']:.2%}"
                ),
                snapshot=snapshot, trade_id=fill["trade_id"])
@@ -519,6 +532,7 @@ def run_once(
     assert fresh_account is not None
     result.account = _account_view(fresh_account, ledger.positions(account_id), quotes)
     result.account["index_regime"] = index_regime
+    result.account["regime"] = dict(regime_info)
     if result.trades and execute and not replay:
         notify.notify_fills(result.trades, account_name)
     return result

@@ -249,6 +249,31 @@ def cmd_agent_macro_snapshot(args) -> int:
     return 0
 
 
+def cmd_regime(args) -> int:
+    """查看 / 刷新运行时宏观档位（实时定档，带防抖与高危约束）。"""
+    from . import regime as regime_mod
+    from .engine import _index_context
+
+    account = ledger.get_account(args.account)
+    if account is None:
+        print(f"⚠️ 账户不存在：{args.account}", file=sys.stderr)
+        return 2
+    record = ledger.get_plan(int(account["id"]))
+    plan = (record or {}).get("payload") or {}
+    if not args.refresh:
+        info = regime_mod.preview(int(account["id"]), plan)
+        info["explain"] = "读上一次落库的生效档位；加 --refresh 用实时指数重新解析"
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+    index_ctx, _ = _index_context(MarketClient(), None, False)
+    info = regime_mod.resolve(
+        int(account["id"]), plan=plan, index_ctx=index_ctx, persist=not args.dry_run
+    )
+    info["dry_run"] = bool(args.dry_run)
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_agent_quote(args) -> int:
     codes = [c.strip() for c in str(args.codes).split(",") if c.strip()]
     from .engine import _quote_dict
@@ -338,6 +363,28 @@ def cmd_agent_trail(args) -> int:
     return 0
 
 
+def _refresh_regime(account_name: str) -> dict:
+    """非交易时段也用实时指数刷新一次档位，保证监控页显示的是最新判断。"""
+    from . import regime as regime_mod
+    from .engine import _index_context
+
+    account = ledger.get_account(account_name)
+    if account is None:
+        return {}
+    record = ledger.get_plan(int(account["id"]))
+    plan = (record or {}).get("payload") or {}
+    if not plan:
+        return {}
+    try:
+        index_ctx, _ = _index_context(MarketClient(), None, False)
+    except Exception:  # noqa: BLE001 - 行情不可达时保持上一档
+        index_ctx = {"error": "index_unavailable"}
+    info = regime_mod.resolve(int(account["id"]), plan=plan, index_ctx=index_ctx, persist=True)
+    if info.get("changed"):
+        print(f"档位切换: {info['previous']} → {info['regime']}｜{info['reason']}")
+    return info
+
+
 def cmd_tick(args) -> int:
     """定时任务专用：交易时段跑一轮；收盘后写快照；其余时段直接跳过。"""
     state = session_state()
@@ -350,6 +397,14 @@ def cmd_tick(args) -> int:
             verbose=False,
         )
         print(f"tick: {state.label} 决策 {len(result.decisions)} 条，成交 {len(result.trades)} 笔")
+        info = (result.account or {}).get("regime") or {}
+        if info:
+            tag = "档位切换" if info.get("changed") else "档位"
+            print(
+                f"{tag}: {info.get('regime')}（计划默认 {info.get('plan')}｜实时指数 {info.get('live') or '—'}｜"
+                f"总仓≤{float(info.get('cap_total', 0)):.0%} 单票≤{float(info.get('cap_single', 0)):.0%}）"
+                + (f"｜{info.get('reason')}" if info.get("changed") else "")
+            )
         for t in result.trades:
             side = "买入" if t["side"] == "buy" else "卖出"
             print(
@@ -380,6 +435,7 @@ def cmd_tick(args) -> int:
             f"总资产 {acc.get('total_equity', 0):,.2f} 浮盈 {acc.get('unrealized_pnl', 0):+,.2f}"
         )
     elif state.phase == "post_close":
+        _refresh_regime(args.account)
         snap = write_daily_snapshot(args.account)
         print(
             f"tick: 收盘快照 {snap['trade_date']} 总资产 {snap['total_equity']:,.2f} "
@@ -387,6 +443,7 @@ def cmd_tick(args) -> int:
         )
     else:
         print(f"tick: {state.label}，跳过（next_open={state.next_open.isoformat() if state.next_open else '—'}）")
+        _refresh_regime(args.account)
     path = dashboard.build(args.account)
     print(f"dashboard: {path}")
     return 0
@@ -577,6 +634,12 @@ def build_parser() -> argparse.ArgumentParser:
     amsnap.add_argument("--json", default="")
     amsnap.add_argument("--file", default="")
     amsnap.set_defaults(func=cmd_agent_macro_snapshot)
+
+    reg = sub.add_parser("regime", help="查看/刷新运行时宏观档位（实时定档）")
+    reg.add_argument("--account", default="默认模拟盘")
+    reg.add_argument("--refresh", action="store_true", help="用实时指数重新解析并落库")
+    reg.add_argument("--dry-run", action="store_true", help="只算不写库")
+    reg.set_defaults(func=cmd_regime)
 
     tick = sub.add_parser("tick", help="定时任务：交易时段跑一轮，收盘后写快照")
     tick.add_argument("--account", default="默认模拟盘")

@@ -164,6 +164,17 @@ CREATE TABLE IF NOT EXISTS agent_run (
     token_out INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'ok'
 );
+
+CREATE TABLE IF NOT EXISTS regime_state (
+    account_id INTEGER PRIMARY KEY,
+    regime TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '',
+    live_regime TEXT NOT NULL DEFAULT '',
+    effective_date TEXT NOT NULL DEFAULT '',
+    loosened_on TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -646,6 +657,47 @@ def get_plan(account_id: int, plan_id: str | None = None) -> dict | None:
         out = dict(row)
         out["payload"] = json.loads(out["payload"])
         return out
+
+
+# ============================================================
+# 宏观档位状态（运行时）
+# ============================================================
+def get_regime_state(account_id: int) -> dict | None:
+    """上一轮生效的宏观档位；没有记录返回 None。"""
+    init_db()
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM regime_state WHERE account_id = ?", (account_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def save_regime_state(
+    account_id: int,
+    *,
+    regime: str,
+    source: str = "",
+    live_regime: str = "",
+    effective_date: str = "",
+    loosened_on: str = "",
+    reason: str = "",
+) -> dict:
+    """写入/覆盖本轮生效档位。"""
+    init_db()
+    with tx() as conn:
+        conn.execute(
+            "INSERT INTO regime_state(account_id, regime, source, live_regime, effective_date, "
+            "loosened_on, reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(account_id) DO UPDATE SET regime=excluded.regime, source=excluded.source, "
+            "live_regime=excluded.live_regime, effective_date=excluded.effective_date, "
+            "loosened_on=excluded.loosened_on, reason=excluded.reason, updated_at=excluded.updated_at",
+            (account_id, regime, source, live_regime, effective_date, loosened_on, reason, now_iso()),
+        )
+        row = conn.execute(
+            "SELECT * FROM regime_state WHERE account_id = ?", (account_id,)
+        ).fetchone()
+        assert row is not None
+        return dict(row)
 
 
 # ============================================================

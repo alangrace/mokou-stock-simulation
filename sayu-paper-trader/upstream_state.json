@@ -3,7 +3,7 @@
   "branch": "main",
   "last_seen_sha": "25395d3285c6",
   "last_seen_date": "2026-11-26T07:25:34Z",
-  "last_checked_at": "2026-12-02T08:15:00+08:00",
+  "last_checked_at": "2026-12-07T09:05:00+08:00",
   "watch_paths": [
     "SayuStock/stock_papertrade",
     "SayuStock/stock_agent",
@@ -25,9 +25,9 @@
   "upstream_head": {
     "sha": "25395d3285c6",
     "date": "2026-11-26T07:25:34Z",
-    "checked_at": "2026-12-02T08:15:00+08:00",
+    "checked_at": "2026-12-07T09:05:00+08:00",
     "title": "优化多日分时数据覆盖与腾讯源解析，增强东方财富请求重试",
     "watch_paths_touched": false,
-    "note": "只改行情适配层（intraday/tencent/eastmoney 重试），未触及 papertrade/agent/macro/papertrade_models，对本地策略无影响。"
+    "note": "只改行情适配层（intraday/tencent/eastmoney 重试），未触及 papertrade/agent/macro/papertrade_models，对本地策略无影响。2026-12-07 周检复核：repo head 仍为 25395d3285c6，watch 路径零新提交。"
   }
 }

@@ -8,6 +8,7 @@ from typing import Any
 from . import ledger
 from .config import TZ
 from .engine import MACRO_CAPS, _account_view, _quote_dict
+from . import regime as regime_mod
 from .market import MarketClient, MarketError
 
 
@@ -26,6 +27,9 @@ def collect(account_name: str, market: MarketClient | None = None) -> dict[str, 
             quotes = {}
     view = _account_view(account, positions, quotes)
     plan = ledger.get_plan(int(account["id"]))
+    regime_info = regime_mod.preview(
+        int(account["id"]), (plan or {}).get("payload") or {}
+    )
     return {
         "as_of": datetime.now(TZ).isoformat(timespec="seconds"),
         "account": account,
@@ -35,6 +39,7 @@ def collect(account_name: str, market: MarketClient | None = None) -> dict[str, 
         "decisions": ledger.recent_decisions(int(account["id"]), limit=25),
         "broadcasts": ledger.recent_broadcasts(int(account["id"]), limit=20),
         "snapshots": ledger.snapshots(int(account["id"]), limit=10),
+        "regime": regime_info,
     }
 
 
@@ -56,8 +61,11 @@ def render_text(data: dict[str, Any]) -> str:
     plan = data["plan"]
     if plan:
         p = plan["payload"]
+        info = data.get("regime") or {}
+        effective = info.get("regime") or p["macro"]["regime"]
         lines.append(
-            f"入场计划：{p['name']}（{p['plan_id']}）｜宏观 {p['macro']['regime']}｜"
+            f"入场计划：{p['name']}（{p['plan_id']}）｜宏观 {effective}"
+            f"（计划默认 {p['macro']['regime']}，实时 {info.get('live') or '—'}）｜"
             f"候选 {len(p['universe'])} 只｜评分阈值 {p['entry']['min_score']}"
         )
     if view["positions"]:
@@ -161,14 +169,18 @@ def render_markdown(data: dict[str, Any]) -> str:
     lines += ["", "## 入场计划", ""]
     if plan:
         p = plan["payload"]
+        regime_info = data.get("regime") or {}
+        effective_regime = regime_info.get("regime") or p["macro"]["regime"]
         lines += [
             f"- 计划：**{p['name']}**（{p['plan_id']}，状态 {plan['status']}）",
-            f"- 宏观档位：**{p['macro']['regime']}** — {p['macro']['note']}",
+            f"- 计划默认档位：**{p['macro']['regime']}** — {p['macro']['note']}",
             f"- 风险预算：总仓 ≤ {p['risk']['max_total_exposure_pct']:.0%}，"
             f"单票 ≤ {p['risk']['max_single_pct']:.0%}，最多 {p['risk']['max_positions']} 只，"
             f"最低现金 {p['risk']['min_cash_pct']:.0%}",
-            f"- 宏观档位实际上限：总仓 ≤ {MACRO_CAPS.get(p['macro']['regime'], (1, 1))[0]:.0%}，"
-            f"单票 ≤ {MACRO_CAPS.get(p['macro']['regime'], (1, 1))[1]:.0%}（与计划上限取更小值）",
+            f"- 宏观档位实际上限：总仓 ≤ {MACRO_CAPS.get(effective_regime, (1, 1))[0]:.0%}，"
+            f"单票 ≤ {MACRO_CAPS.get(effective_regime, (1, 1))[1]:.0%}（与计划上限取更小值）",
+            f"- 本轮生效档位：**{effective_regime}**（来源 {regime_info.get('source') or '—'}，"
+            f"更新 {regime_info.get('effective_date') or '—'}）",
             f"- 入场阈值：score ≥ {p['entry']['min_score']}，须站上 MA20，"
             f"RSI6 {p['entry']['min_rsi6']:.0f}~{p['entry']['max_rsi6']:.0f}",
             "",

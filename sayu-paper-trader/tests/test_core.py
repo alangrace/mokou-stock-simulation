@@ -264,6 +264,150 @@ class PlannerTests(unittest.TestCase):
         self.assertAlmostEqual(budget, 50_000.0)
         self.assertEqual(note, "")
 
+class RegimeTests(unittest.TestCase):
+    """运行时宏观档位：实时定档 + 防抖 + 高危约束。"""
+
+    def setUp(self) -> None:
+        ledger.init_db()
+        # 清掉其他测试遗留的宏观快照/事件，保证档位解析从干净状态开始
+        with ledger.tx() as conn:
+            conn.execute("DELETE FROM macro_snapshot")
+            conn.execute("DELETE FROM macro_event")
+            conn.execute("DELETE FROM regime_state")
+        self.account = ledger.create_account(f"档位盘-{self._testMethodName}", cash=1_000_000)
+        self.aid = int(self.account["id"])
+
+    def _plan(self, plan_regime: str = "防御") -> dict:
+        from papertrader.plan import validate_plan
+
+        return validate_plan(
+            {
+                "plan_id": "p-regime",
+                "name": "档位测试计划",
+                "account": self.account["name"],
+                "macro": {"regime": plan_regime, "note": "测试用宏观依据八字以上"},
+                "risk": {"max_total_exposure_pct": 0.8, "max_single_pct": 0.1,
+                         "max_positions": 10, "min_cash_pct": 0.1},
+                "entry": {"stop_pct": -0.06, "take_pct": 0.12},
+                "universe": [{"code": "600028", "name": "中国石化", "thesis": "测试"}],
+            }
+        )
+
+    @staticmethod
+    def _ctx(above: bool, ma20: float, ma60: float) -> dict:
+        return {"price": 3600.0, "change_pct": 0.0, "above_ma20": above,
+                "ma20": ma20, "ma60": ma60, "regime": "中性"}
+
+    def test_index_regime_mapping(self) -> None:
+        from papertrader import regime
+
+        self.assertEqual(regime.index_regime(self._ctx(True, 3700, 3600)), "进攻")
+        self.assertEqual(regime.index_regime(self._ctx(False, 3500, 3600)), "防御")
+        self.assertEqual(regime.index_regime(self._ctx(True, 3500, 3600)), "中性")
+        self.assertEqual(regime.index_regime(self._ctx(False, 3700, 3600)), "中性")
+        self.assertIsNone(regime.index_regime({"error": "boom"}))
+
+    def test_resolve_switches_by_live_index(self) -> None:
+        from papertrader import regime
+
+        plan = self._plan("防御")
+        # 没有当日快照 → 用实时指数
+        info = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(True, 3500, 3600), today="2026-12-09"
+        )
+        self.assertEqual(info["regime"], "中性")
+        self.assertTrue(info["changed"])
+        self.assertEqual(info["source"], "index")
+        self.assertAlmostEqual(info["cap_total"], 0.60)
+        # 落库后再次解析应保持一致，且不再重复记录切换
+        again = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(True, 3500, 3600), today="2026-12-09"
+        )
+        self.assertFalse(again["changed"])
+        self.assertEqual(ledger.get_regime_state(self.aid)["regime"], "中性")
+
+    def test_tighten_is_immediate(self) -> None:
+        from papertrader import regime
+
+        plan = self._plan("进攻")
+        first = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(True, 3700, 3600), today="2026-12-09"
+        )
+        self.assertEqual(first["regime"], "进攻")
+        tight = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(False, 3500, 3600), today="2026-12-09"
+        )
+        self.assertEqual(tight["regime"], "防御")
+        self.assertTrue(tight["changed"])
+
+    def test_loosen_once_per_day(self) -> None:
+        from papertrader import regime
+
+        plan = self._plan("防御")
+        a = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(False, 3500, 3600), today="2026-12-09"
+        )
+        self.assertEqual(a["regime"], "防御")
+        b = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(True, 3500, 3600), today="2026-12-09"
+        )
+        self.assertEqual(b["regime"], "中性")
+        self.assertTrue(b["changed"])
+        # 同一天再收紧再放宽 → 放宽被防抖挡住
+        c = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(False, 3500, 3600), today="2026-12-09"
+        )
+        self.assertEqual(c["regime"], "防御")
+        d = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(True, 3500, 3600), today="2026-12-09"
+        )
+        self.assertEqual(d["regime"], "防御")
+        self.assertFalse(d["changed"])
+        self.assertIn("防抖", d["reason"])
+
+    def test_risk_off_blocks_attack(self) -> None:
+        from papertrader import regime
+
+        macro.upsert_event(
+            {"slug": "test_shock", "title": "测试高危冲击", "severity": 5,
+             "direction": "risk_off", "status": "open"}
+        )
+        plan = self._plan("防御")
+        info = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(True, 3700, 3600), today="2026-12-09"
+        )
+        self.assertEqual(info["regime"], "中性")
+        self.assertIn("risk_off_guard", info["source"])
+        macro.upsert_event({"slug": "test_shock", "title": "测试高危冲击", "status": "settled"})
+
+    def test_snapshot_overrides_index(self) -> None:
+        from papertrader import regime
+
+        macro.save_snapshot(
+            {"regime": "防御", "as_of": "2026-12-09T08:40:00+08:00",
+             "note": "测试快照", "sources": ["https://example.com"]}
+        )
+        plan = self._plan("防御")
+        info = regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(True, 3700, 3600), today="2026-12-09"
+        )
+        self.assertEqual(info["regime"], "防御")
+        self.assertEqual(info["source"], "macro_snapshot")
+
+    def test_unreachable_keeps_previous(self) -> None:
+        from papertrader import regime
+
+        plan = self._plan("防御")
+        regime.resolve(
+            self.aid, plan=plan, index_ctx=self._ctx(True, 3500, 3600), today="2026-12-08"
+        )
+        info = regime.resolve(
+            self.aid, plan=plan, index_ctx={"error": "network"}, today="2026-12-09"
+        )
+        self.assertEqual(info["regime"], "中性")
+        self.assertFalse(info["changed"])
+        self.assertIn("保持", info["reason"])
+
 
 class MacroTests(unittest.TestCase):
     def setUp(self) -> None:

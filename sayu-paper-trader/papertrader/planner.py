@@ -243,7 +243,18 @@ def position_budget(
     return qty, budget, ""
 
 
-def snapshot_for_buy(plan: dict, candidate: dict, ind: dict, quote: dict, qty: int, score: float) -> dict:
+def snapshot_for_buy(
+    plan: dict,
+    candidate: dict,
+    ind: dict,
+    quote: dict,
+    qty: int,
+    score: float,
+    *,
+    macro_regime: str | None = None,
+    macro_note: str | None = None,
+) -> dict:
+    """买点快照。macro_regime 传本轮实时解析出的档位（缺省回退计划档位）。"""
     entry = plan["entry"]
     price = float(quote["price"])
     stop_pct = float(candidate.get("stop_pct", entry["stop_pct"]))
@@ -255,8 +266,8 @@ def snapshot_for_buy(plan: dict, candidate: dict, ind: dict, quote: dict, qty: i
         "plan_take_pct": round(take_pct, 4),
         "plan_take_price": round(price * (1 + take_pct), 3),
         "plan_thesis": candidate.get("thesis", ""),
-        "macro_regime": plan["macro"]["regime"],
-        "macro_note": plan["macro"]["note"],
+        "macro_regime": macro_regime or plan["macro"]["regime"],
+        "macro_note": macro_note or plan["macro"]["note"],
         "score": score,
         "planned_qty": qty,
         "indicators": ind,

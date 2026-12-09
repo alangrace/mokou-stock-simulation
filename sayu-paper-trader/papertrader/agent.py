@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from . import ledger, macro, planner, report
+from . import ledger, macro, planner, regime as regime_mod, report
 from .calendar import session_state
 from .engine import _index_context, _quote_dict
 from .indicators import compute
@@ -76,6 +76,11 @@ def build_context(account_name: str, market: MarketClient | None = None) -> dict
     ]
 
     index_ctx, index_regime = _index_context(market, None, False)
+    account_id = int(data["account"]["id"])
+    # 只读预览：不落库、不写审计，只是把引擎会用的档位告诉模型
+    regime_info = regime_mod.resolve(
+        account_id, plan=plan, index_ctx=index_ctx, persist=False
+    )
     snapshot = macro.latest_snapshot()
     if snapshot and snapshot.get("sources_json"):
         try:
@@ -101,6 +106,7 @@ def build_context(account_name: str, market: MarketClient | None = None) -> dict
         "as_of": data["as_of"],
         "session": session_state().as_dict(),
         "index": {**index_ctx, "regime": index_regime},
+        "regime": regime_info,
         "account": account,
         "plan": plan_record,
         "positions": positions,
