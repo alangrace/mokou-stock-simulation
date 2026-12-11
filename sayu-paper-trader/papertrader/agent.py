@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from . import ledger, macro, planner, regime as regime_mod, report
+from . import ledger, macro, planner, pool, regime as regime_mod, report
 from .calendar import session_state
 from .engine import _index_context, _quote_dict
 from .indicators import compute
@@ -65,7 +65,11 @@ def build_context(account_name: str, market: MarketClient | None = None) -> dict
     positions = view["positions"]
     held = {str(p["code"]) for p in positions}
 
-    universe = plan.get("universe", []) if plan else []
+    # 与 engine 保持一致：核心层 ∪ 轮动层 ∪ 持仓层（否则模型看到的池子与引擎实际遍历的不一致）
+    if plan:
+        universe = pool.effective_universe(int(data["account"]["id"]), plan, positions=positions)
+    else:
+        universe = []
     codes = [str(c.get("code", "")) for c in universe] + [str(p["code"]) for p in positions]
     codes = [c for c in dict.fromkeys(codes) if c]
     quotes = market.batch_quotes(codes) if codes else {}
