@@ -169,7 +169,8 @@ python3.12 -m papertrader.cli pool list    # 查看三层候选池
 | Agent dry-run 决策 | 2026-11-20 13:00 至 2026-11-23 15:00，工作日 09:00–14:30 每 30 分钟 | schedule-1dfe4947-ab14-49c5-87fb-377138d8161c |
 | Agent dry-run 收盘前扫描 | 同一时段 14:45 | schedule-203b40f1-5461-429d-ae74-8d8e146b916e |
 | **Agent 主动决策（LLM 决策层）** | 工作日 10:15 / 11:15 / 13:15 | schedule-3ada88b4-7ad2-4e88-a7f6-f61bae5b7273 |
-| **开盘前补跑检查** | 工作日 09:15（下次 2026-12-03） | schedule-76302690-3466-4166-b3a0-4aeedd076d74 |
+| **开盘前补跑检查** | 工作日 09:15 | schedule-76302690-3466-4166-b3a0-4aeedd076d74 |
+| **候选池每日轮动** | 工作日 09:20 | schedule-1d4a704c-ed59-41b8-bb1f-bcaa6698a4a7 |
 | 检查 SayuStock 模拟盘策略更新 | 每周一 09:00（下次 2026-12-07） | schedule-f3464ae8-63cd-4bf6-87c2-e972d2039b69 |
 | P3 切换复盘提醒 | 2026-11-23 15:30 一次性 | schedule-b83eff03-249f-488a-a4f6-5205426bcf2a |
 
