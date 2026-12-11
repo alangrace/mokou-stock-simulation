@@ -257,8 +257,9 @@ def snapshot_for_buy(
     """买点快照。macro_regime 传本轮实时解析出的档位（缺省回退计划档位）。"""
     entry = plan["entry"]
     price = float(quote["price"])
-    stop_pct = float(candidate.get("stop_pct", entry["stop_pct"]))
-    take_pct = float(candidate.get("take_pct", entry["take_pct"]))
+    # 轮动层候选没有个性化止损/止盈，回退到计划默认值（None 也要能回落）
+    stop_pct = float(candidate.get("stop_pct") or entry["stop_pct"])
+    take_pct = float(candidate.get("take_pct") or entry["take_pct"])
     return {
         "plan_entry": round(price, 4),
         "plan_stop_pct": round(stop_pct, 4),

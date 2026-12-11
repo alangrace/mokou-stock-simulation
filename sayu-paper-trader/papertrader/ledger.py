@@ -175,6 +175,22 @@ CREATE TABLE IF NOT EXISTS regime_state (
     reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
+
+-- 三层候选池：核心层（人定，不轮动）/ 轮动层（每日重算）/ 持仓层（跟随账本）
+CREATE TABLE IF NOT EXISTS pool_state (
+    account_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    layer TEXT NOT NULL,
+    sector TEXT NOT NULL DEFAULT '',
+    score REAL NOT NULL DEFAULT 0,
+    entered_on TEXT NOT NULL DEFAULT '',
+    expires_on TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (account_id, code)
+);
+CREATE INDEX IF NOT EXISTS ix_pool_layer ON pool_state(account_id, layer);
 """
 
 

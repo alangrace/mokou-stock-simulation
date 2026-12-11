@@ -3,6 +3,72 @@
   "name": "2026-11-18 防御档入场计划",
   "account": "默认模拟盘",
   "created_at": "2026-11-18T11:45:00+08:00",
+  "core_universe": [
+    {
+      "code": "600276",
+      "name": "恒瑞医药",
+      "sector": "医药",
+      "weight": 1,
+      "defensive": true,
+      "thesis": "创新药龙头，防御属性；长期跟踪的医药核心仓位"
+    },
+    {
+      "code": "601318",
+      "name": "中国平安",
+      "sector": "保险",
+      "weight": 1,
+      "defensive": true,
+      "thesis": "保险龙头，低估值高股息，负债端与投资端均有修复空间；防御档可作金融底仓"
+    },
+    {
+      "code": "600028",
+      "name": "中国石化",
+      "sector": "石化",
+      "weight": 1,
+      "defensive": true,
+      "thesis": "一体化石化龙头，高股息；RSI 未超买时作为防御底仓"
+    },
+    {
+      "code": "600900",
+      "name": "长江电力",
+      "sector": "公用事业",
+      "weight": 1,
+      "defensive": true,
+      "thesis": "水电龙头，现金流稳定；等 RSI 从超买回落再考虑，不追高"
+    },
+    {
+      "code": "600887",
+      "name": "伊利股份",
+      "sector": "食品饮料",
+      "weight": 1,
+      "defensive": true,
+      "thesis": "乳制品龙头，必需消费属性；估值低位，等超买消化"
+    },
+    {
+      "code": "000333",
+      "name": "美的集团",
+      "sector": "家电",
+      "weight": 1,
+      "defensive": false,
+      "thesis": "家电龙头，全球化与 ToB 业务扩张；可选消费"
+    },
+    {
+      "code": "601088",
+      "name": "中国神华",
+      "sector": "煤炭",
+      "weight": 0.8,
+      "defensive": true,
+      "thesis": "煤电一体化，高股息；RSI 过高时只做观察"
+    },
+    {
+      "code": "601899",
+      "name": "紫金矿业",
+      "sector": "有色",
+      "weight": 0.8,
+      "defensive": true,
+      "thesis": "金铜资源龙头，受益金价与铜价上行；属上游资源，防御档可配"
+    }
+  ],
   "macro": {
     "regime": "防御",
     "note": "上证 3570 位于 MA20(3648)/MA60(3799) 下方，RSI6 13 超卖、20 日 -3.9%，量能偏弱；按防御档总仓≤30%、单票≤5%，只买高股息/公用/必需消费/上游资源",

@@ -1401,6 +1401,167 @@ class MarketFallbackTests(unittest.TestCase):
             with self.assertRaises(self.market.MarketError):
                 self.client._sina_kline("000333", 5)
 
+
+
+class PoolTests(unittest.TestCase):
+    """三层候选池与每日轮动（数量上限不是目标、达标不足就少进）。"""
+
+    def setUp(self) -> None:
+        from papertrader import pool
+
+        self.pool = pool
+        self.account = ledger.create_account(f"池测试-{self._testMethodName}", cash=1_000_000)
+        self.account_id = int(self.account["id"])
+        with ledger.connect() as conn:
+            conn.execute("DELETE FROM pool_state WHERE account_id = ?", (self.account_id,))
+
+    @staticmethod
+    def _item(code: str, score: float, **kw) -> dict:
+        base = {
+            "code": code,
+            "name": "票" + code,
+            "sector": "金融",
+            "score": score,
+            "price": 10.0,
+            "rsi6": 50.0,
+            "above_ma20": True,
+            "above_ma60": True,
+            "pct_20d": 3.0,
+        }
+        base.update(kw)
+        return base
+
+    def test_cap_is_upper_bound_not_target(self) -> None:
+        """达标数少于上限时，有几只算几只，不补空位、不降门槛。"""
+        scanned = [self._item("600001", 0.30), self._item("600002", 0.28)]
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10
+        )
+        self.assertEqual(len(picked), 2)  # 上限 16，但只有 2 只达标
+        self.assertEqual(rejected, [])
+
+    def test_never_lowers_threshold_to_fill_cap(self) -> None:
+        """只有 1 只达标时，不能为了让轮动层看起来满而降低门槛。"""
+        scanned = [self._item("600001", 0.26), self._item("600002", 0.24)]
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10
+        )
+        self.assertEqual([p["code"] for p in picked], ["600001"])
+        self.assertEqual(rejected[0]["code"], "600002")
+        self.assertIn("门槛", rejected[0]["why"])
+
+    def test_regime_caps_and_floors(self) -> None:
+        """进攻 20/0.20、中性 16/0.25、防御 10/0.30，档位越弱越挑剔。"""
+        self.assertEqual(self.pool.ROTATION_CAPS["进攻"], 20)
+        self.assertEqual(self.pool.ROTATION_CAPS["中性"], 16)
+        self.assertEqual(self.pool.ROTATION_CAPS["防御"], 10)
+        self.assertLess(self.pool.SCORE_FLOORS["进攻"], self.pool.SCORE_FLOORS["中性"])
+        self.assertLess(self.pool.SCORE_FLOORS["中性"], self.pool.SCORE_FLOORS["防御"])
+        scanned = [self._item("60%04d" % i, 0.40) for i in range(100)]
+        for regime, cap in (("进攻", 20), ("中性", 16), ("防御", 10)):
+            picked, _ = self.pool.select_rotation(
+                scanned, regime=regime, equity=1_000_000, single_cap_pct=0.10
+            )
+            self.assertLessEqual(len(picked), cap)
+
+    def test_sector_cap_limits_same_industry(self) -> None:
+        """同一行业最多 2 只，第 3 只被挡。"""
+        scanned = [
+            self._item("600001", 0.40, sector="金融"),
+            self._item("600002", 0.39, sector="金融"),
+            self._item("600003", 0.38, sector="金融"),
+        ]
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10
+        )
+        self.assertEqual(len(picked), 2)
+        self.assertIn("行业", rejected[0]["why"])
+
+    def test_unaffordable_rejected(self) -> None:
+        """一手金额超过单票上限的票不进轮动层（茅台永不入选）。"""
+        scanned = [self._item("600519", 0.45, price=1524.0)]
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="中性", equity=999_000, single_cap_pct=0.10
+        )
+        self.assertEqual(picked, [])
+        self.assertIn("一手", rejected[0]["why"])
+
+    def test_unknown_sector_rejected(self) -> None:
+        """没有行业映射的票不进轮动层，否则同行业上限会失效。"""
+        scanned = [self._item("600001", 0.50, sector="")]
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10
+        )
+        self.assertEqual(picked, [])
+        self.assertIn("行业未知", rejected[0]["why"])
+
+    def test_hard_exit_on_broken_trend(self) -> None:
+        """跌破 MA60 且 20 日 <= -15% 立即出池。"""
+        scanned = [self._item("600001", 0.55, above_ma60=False, pct_20d=-18.0)]
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10
+        )
+        self.assertEqual(picked, [])
+        self.assertIn("硬出池", rejected[0]["why"])
+
+    def test_defensive_only_picks_defensive_sectors(self) -> None:
+        """防御档只从防御性行业选。"""
+        scanned = [
+            self._item("300001", 0.60, sector="电子"),
+            self._item("600001", 0.35, sector="煤炭"),
+        ]
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="防御", equity=1_000_000, single_cap_pct=0.10
+        )
+        self.assertEqual([p["code"] for p in picked], ["600001"])
+        self.assertIn("防御档", rejected[0]["why"])
+
+    def test_expiry_resets_entered_on(self) -> None:
+        """进池满 20 个交易日就重新竞标（entered_on 刷新）。"""
+        keep = {"600001": {"entered_on": "2026-01-05", "name": "老票"}}
+        scanned = [self._item("600001", 0.40)]
+        picked, _ = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10,
+            keep=keep, day=date(2026, 12, 11),
+        )
+        self.assertEqual(picked[0]["entered_on"], "2026-12-11")
+        self.assertGreater(picked[0]["expires_on"], "2026-12-11")
+
+    def test_rotation_persists_and_expires(self) -> None:
+        """落库的轮动层能被 effective_universe 读出；过期行自动失效。"""
+        plan = {"core_universe": [{"code": "600276", "name": "恒瑞医药", "sector": "医药"}]}
+        self.pool.save_rotation(
+            self.account_id,
+            [{"code": "600930", "name": "华电新能", "sector": "公用事业", "score": 0.45,
+              "entered_on": date.today().isoformat(), "expires_on": "2099-01-01"}],
+            day=date.today(),
+        )
+        codes = {c["code"] for c in self.pool.effective_universe(self.account_id, plan, positions=[])}
+        self.assertIn("600930", codes)
+        self.assertIn("600276", codes)
+        with ledger.tx() as conn:
+            conn.execute(
+                "UPDATE pool_state SET entered_on = ? WHERE account_id = ? AND code = ?",
+                ("2025-01-01", self.account_id, "600930"),
+            )
+        codes2 = {c["code"] for c in self.pool.effective_universe(self.account_id, plan, positions=[])}
+        self.assertNotIn("600930", codes2)
+
+    def test_holdings_layer_survives_rotation(self) -> None:
+        """持仓即使不在核心层，也必须留在候选集里（否则无法止损）。"""
+        plan = {"core_universe": [{"code": "600276", "name": "恒瑞医药", "sector": "医药"}]}
+        positions = [{"code": "601668", "name": "中国建筑", "qty": 100}]
+        codes = {c["code"] for c in self.pool.effective_universe(self.account_id, plan, positions=positions)}
+        self.assertIn("601668", codes)
+
+    def test_core_layer_falls_back_to_universe(self) -> None:
+        """计划没有 core_universe 时用 universe 兜底（向后兼容）。"""
+        plan = {"universe": [{"code": "600036", "name": "招商银行", "sector": "银行"}]}
+        core = self.pool.core_layer(plan)
+        self.assertEqual(len(core), 1)
+        self.assertEqual(core[0]["sector"], "金融")  # 银行 -> 金融
+
+
 if __name__ == "__main__":
     unittest.main()
 

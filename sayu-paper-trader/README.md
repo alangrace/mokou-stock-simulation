@@ -4,7 +4,9 @@
 
 - 纯 Python 3.12 标准库，不依赖 gsuid_core、不依赖 LLM；
 - 用 SQLite 做单源账本（账户 / 持仓 / 流水 / 决策 / 快照 / 计划 / 播报）；
-- 用东方财富公开行情做实时价 / 日 K / 1 分钟 K；
+- 行情三级回退：东方财富 → 腾讯（`web.ifzq` / `ifzq` 双域名）→ 新浪日 K；成交量统一为「手」（科创板 688 按上游口径换算）；
+- 候选池三层轮动：核心层（人定）/ 轮动层（每日全市场重算）/ 持仓层（跟随账本），规则见 [docs/pool-rotation-rules.md](../docs/pool-rotation-rules.md)；
+- 宏观档位运行时自动解析（实时指数 MA20/MA60 + 当日快照 + 防抖 + 高危护栏），不再依赖计划里的静态值；
 - 用规则化 planner 替代 LLM 决策层，保留同样的**计划字段 + 硬闸 + 原子成交**契约；
 - 支持实时心跳（daemon）与历史时点回放（replay）。
 
@@ -35,7 +37,12 @@ python3.12 -m papertrader.cli run --account 回放盘-20261118 \
 # 5) 实时心跳：等到开盘，每 10 分钟一轮，13:15 退出
 python3.12 -m papertrader.cli daemon --account 默认模拟盘 --interval 600 --until 13:15
 
-# 6) 查看状态 / 生成 Markdown 报告 / 生成可视化页面
+# 6) 候选池：全市场扫描 / 每日轮动 / 查看三层
+python3.12 -m papertrader.cli pool scan
+python3.12 -m papertrader.cli pool rotate --dry-run
+python3.12 -m papertrader.cli pool list
+
+# 7) 查看状态 / 生成 Markdown 报告 / 生成可视化页面
 python3.12 -m papertrader.cli status --account 默认模拟盘 --md live-status.md
 python3.12 -m papertrader.cli dashboard --account 默认模拟盘
 open reports/dashboard.html

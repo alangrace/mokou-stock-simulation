@@ -511,6 +511,132 @@ def cmd_screen(args) -> int:
     return 0
 
 
+
+def cmd_pool_scan(args) -> int:
+    """全市场扫描（只读，不写库）。"""
+    from . import screener
+
+    data = screener.scan(min_amt20_yi=args.min_amt)
+    print(
+        f"全市场 {data['scanned']} 只 → 粗筛 {data['coarse']} 只 → 有效打分 {len(data['scored'])} 只"
+        f"（{data['elapsed']}s）"
+    )
+    rows = sorted(data["scored"], key=lambda x: -x["score"])
+    print(f"{'code':<7}{'name':<10}{'sector':<8}{'score':>7}{'price':>9}{'rsi6':>7}{'20d%':>8}{'amt20':>8}")
+    for row in rows[: args.top]:
+        print(
+            f"{row['code']:<7}{row['name']:<10}{(row['sector'] or '-'):<8}"
+            f"{row['score']:>+7.2f}{row['price']:>9.2f}{(row['rsi6'] or 0):>7.1f}"
+            f"{(row['pct_20d'] or 0):>+8.1f}{row['amt20_yi']:>8.1f}"
+        )
+    return 0
+
+
+def cmd_pool_rotate(args) -> int:
+    """每日轮动：扫描 → 按当前档位选轮动层 → 落库（默认写库）。"""
+    from . import pool, regime as regime_mod, screener
+    from .engine import _index_context
+
+    account = ledger.get_account(args.account)
+    if account is None:
+        print(f"⚠️ 账户不存在：{args.account}", file=sys.stderr)
+        return 2
+    account_id = int(account["id"])
+    record = ledger.get_plan(account_id)
+    if record is None:
+        print("⚠️ 没有启用的入场计划", file=sys.stderr)
+        return 2
+    plan = record["payload"]
+
+    index_ctx, _ = _index_context(MarketClient(), None, False)
+    info = regime_mod.resolve(account_id, plan=plan, index_ctx=index_ctx, persist=False)
+    regime = str(info["regime"])
+    caps = regime_mod.CAPS.get(regime, (0.6, 0.1))
+
+    positions = ledger.positions(account_id)
+    quotes = MarketClient().batch_quotes([str(p["code"]) for p in positions]) if positions else {}
+    equity = float(account["cash"])
+    for pos in positions:
+        quote = quotes.get(str(pos["code"]))
+        price = quote.price if quote else float(pos.get("last_price") or pos["avg_cost"])
+        equity += price * int(pos["qty"])
+    eff_single = min(float(plan["risk"]["max_single_pct"]), caps[1])
+
+    data = screener.scan(min_amt20_yi=args.min_amt)
+    result = pool.rotate(
+        args.account,
+        plan,
+        regime=regime,
+        equity=equity,
+        single_cap_pct=eff_single,
+        scanned=data["scored"],
+        dry_run=bool(args.dry_run),
+    )
+
+    tag = "dry-run" if args.dry_run else "已写库"
+    print(
+        f"候选池轮动[{tag}] {result['day']}｜{regime}档"
+        f"｜上限 {result['cap']} 只，门槛 {result['floor']:.2f}"
+    )
+    print(
+        f"扫描 {data['scanned']} 只 → 粗筛 {data['coarse']} 只"
+        f" → 达标 {result['eligible']} 只 → 入选 {len(result['picked'])} 只"
+    )
+    print()
+    print(f"{'#':<3}{'code':<7}{'name':<10}{'sector':<8}{'score':>7}{'入池':>12}{'到期':>12}")
+    for i, item in enumerate(result["picked"], 1):
+        print(
+            f"{i:<3}{item['code']:<7}{item['name']:<10}{item['sector']:<8}"
+            f"{item['score']:>+7.2f}{item['entered_on']:>12}{item['expires_on']:>12}"
+        )
+    if result["added"]:
+        print()
+        print("新进：" + "、".join(result["added"]))
+    if result["removed"]:
+        print("出池：" + "、".join(result["removed"]))
+    if result["rejected"]:
+        print()
+        print(f"未入选 {len(result['rejected'])} 只，前 5 条原因：")
+        for item in result["rejected"][:5]:
+            print(f"  {item['code']} {item.get('name', ''):<8} {item['why']}")
+    return 0
+
+
+def cmd_pool_list(args) -> int:
+    """查看三层候选池（只读）。"""
+    from . import pool
+
+    account = ledger.get_account(args.account)
+    if account is None:
+        print(f"⚠️ 账户不存在：{args.account}", file=sys.stderr)
+        return 2
+    account_id = int(account["id"])
+    record = ledger.get_plan(account_id)
+    plan = (record or {}).get("payload") or {}
+    data = pool.summary(account_id, plan)
+
+    print(f"候选池三层（引擎实际遍历 {data['effective']} 只）")
+    print(f"  数量上限 {data['rotation_caps']}｜分数门槛 {data['score_floors']}")
+    print()
+    for layer, items in (
+        (pool.LAYER_CORE, data["core"]),
+        (pool.LAYER_ROTATE, data["rotation"]),
+        (pool.LAYER_HOLD, data["holdings"]),
+    ):
+        print(f"【{layer}】{len(items)} 只")
+        for item in items:
+            score = item.get("score")
+            score_text = f"{float(score):+.2f}" if score is not None else "  —  "
+            extra = ""
+            if item.get("expires_on"):
+                extra = f" 入池 {item.get('entered_on') or '-'} 到期 {item['expires_on']}"
+            print(
+                f"  {item['code']} {item.get('name', ''):<8}"
+                f" {(item.get('sector') or '-'):<6} {score_text}{extra}"
+            )
+        print()
+    return 0
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="SayuStock 模拟盘功能独立复刻")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -655,6 +781,24 @@ def build_parser() -> argparse.ArgumentParser:
     screen = sub.add_parser("screen", help="按计划给候选池打分（不下单）")
     screen.add_argument("--file", required=True)
     screen.set_defaults(func=cmd_screen)
+
+    pool_p = sub.add_parser("pool", help="三层候选池：全市场扫描 / 每日轮动")
+    pool_sub = pool_p.add_subparsers(dest="pool_cmd", required=True)
+
+    pscan = pool_sub.add_parser("scan", help="全市场扫描（只读，不写库）")
+    pscan.add_argument("--min-amt", type=float, default=3.0, help="日均成交额下限（亿元）")
+    pscan.add_argument("--top", type=int, default=30)
+    pscan.set_defaults(func=cmd_pool_scan)
+
+    prot = pool_sub.add_parser("rotate", help="每日轮动：扫描并更新轮动层（默认写库）")
+    prot.add_argument("--account", default="默认模拟盘")
+    prot.add_argument("--min-amt", type=float, default=3.0)
+    prot.add_argument("--dry-run", action="store_true", help="只算不写库")
+    prot.set_defaults(func=cmd_pool_rotate)
+
+    plist = pool_sub.add_parser("list", help="查看三层候选池（只读）")
+    plist.add_argument("--account", default="默认模拟盘")
+    plist.set_defaults(func=cmd_pool_list)
     return p
 
 

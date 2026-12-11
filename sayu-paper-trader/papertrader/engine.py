@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from . import ledger, notify, planner, regime as regime_mod, rules
+from . import ledger, notify, planner, pool, regime as regime_mod, rules
 from .calendar import SessionState, ensure_tz, session_state
 from .config import TZ
 from .indicators import compute
@@ -229,9 +229,11 @@ def run_once(
         index={},
     )
 
-    codes = [str(c["code"]) for c in plan["universe"]]
-    names = {str(c["code"]): str(c["name"]) for c in plan["universe"]}
     positions_before = ledger.positions(account_id)
+    # 候选集 = 核心层 ∪ 轮动层 ∪ 持仓层（轮动层由每日 pool rotate 落库）
+    universe = pool.effective_universe(account_id, plan, positions=positions_before)
+    codes = [str(c["code"]) for c in universe]
+    names = {str(c["code"]): str(c["name"]) for c in universe}
     for p in positions_before:
         codes.append(str(p["code"]))
         names.setdefault(str(p["code"]), str(p.get("name", "")))
@@ -314,7 +316,7 @@ def run_once(
                 blocked_by="no_data",
             )
             continue
-        candidate = next((c for c in plan["universe"] if str(c["code"]) == code), {"code": code, "name": pos.get("name")})
+        candidate = next((c for c in universe if str(c["code"]) == code), {"code": code, "name": pos.get("name")})
         score, _reasons = planner.score_candidate(ind, quote, candidate)
         signal = planner.exit_signal(
             position=pos, quote=quote, score=score, today=today,
@@ -379,7 +381,7 @@ def run_once(
 
     # ============ 2) 候选入场 ============
     held = {str(p["code"]) for p in ledger.positions(account_id)}
-    sector_of = {str(c["code"]): str(c.get("sector", "")) for c in plan["universe"]}
+    sector_of = {str(c["code"]): str(c.get("sector", "")) for c in universe}
     held_sectors: dict[str, int] = {}
     for held_code in held:
         sector = sector_of.get(held_code, "")
@@ -406,7 +408,7 @@ def run_once(
     max_entries = int(plan["entry"].get("max_candidates_per_round", 3))
     entries_this_round = 0
     ranked: list[tuple[float, dict]] = []
-    for candidate in plan["universe"]:
+    for candidate in universe:
         code = str(candidate["code"])
         quote = quotes.get(code)
         ind = indicators.get(code)
