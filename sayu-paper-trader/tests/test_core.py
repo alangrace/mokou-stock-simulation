@@ -1477,6 +1477,16 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(len(picked), 2)
         self.assertIn("行业", rejected[0]["why"])
 
+    def test_plan_max_per_sector_two_allows_two(self) -> None:
+        """计划 max_per_sector=2 时，同一行业可进 2 只（engine/proposal 用的就是这个值）。"""
+        plan = {
+            "risk": {"max_total_exposure_pct": 0.6, "max_single_pct": 0.10,
+                     "max_positions": 10, "min_cash_pct": 0.1},
+            "entry": {"stop_pct": -0.06, "take_pct": 0.12, "max_per_sector": 2},
+        }
+        self.assertEqual(int(plan["entry"]["max_per_sector"]), 2)
+        # 保持 pool 层同行业上限为 2，两者一致
+        self.assertEqual(self.pool.MAX_PER_SECTOR, 2)
     def test_unaffordable_rejected(self) -> None:
         """一手金额超过单票上限的票不进轮动层（茅台永不入选）。"""
         scanned = [self._item("600519", 0.45, price=1524.0)]

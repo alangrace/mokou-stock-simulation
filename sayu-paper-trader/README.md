@@ -112,7 +112,7 @@ python3.12 -m papertrader.cli plan-load --file plans/entry-20261118-defensive.js
   "entry": {
     "min_score": 0.2,
     "max_candidates_per_round": 3,
-    "max_per_sector": 1,
+    "max_per_sector": 2,
     "require_above_ma20": true,
     "min_rsi6": 30,
     "max_rsi6": 75,

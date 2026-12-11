@@ -429,7 +429,7 @@ def _plan_panel(plan: dict | None, regime_info: dict | None = None) -> str:
       <div>风险预算：总仓 ≤ {float(risk["max_total_exposure_pct"]):.0%}，单票 ≤ {float(risk["max_single_pct"]):.0%}，
       最多 {int(risk["max_positions"])} 只，最低现金 {float(risk["min_cash_pct"]):.0%}</div>
       <div>入场阈值：score ≥ {float(entry["min_score"]):.2f} · 站上 MA20 · RSI6 {float(entry["min_rsi6"]):.0f}~{float(entry["max_rsi6"]):.0f}
-      · 单轮最多 {int(entry.get("max_candidates_per_round", 3))} 只 · 同行业最多 {int(entry.get("max_per_sector", 1))} 只</div>
+      · 单轮最多 {int(entry.get("max_candidates_per_round", 3))} 只 · 同行业最多 {int(entry.get("max_per_sector", 2))} 只</div>
     </div>
     <details>
       <summary>展开候选池（{len(p["universe"])} 只）</summary>

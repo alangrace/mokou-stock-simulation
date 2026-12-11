@@ -93,7 +93,7 @@ def validate_plan(raw: dict) -> dict:
     raw["entry"].setdefault("min_rsi6", 25.0)
     raw["entry"].setdefault("max_rsi6", 72.0)
     raw["entry"].setdefault("max_change_pct", 7.0)
-    raw["entry"].setdefault("max_per_sector", 1)
+    raw["entry"].setdefault("max_per_sector", 2)
     raw["exit"].setdefault("score_exit", -0.45)
     for item in universe:
         item.setdefault("weight", 1.0)

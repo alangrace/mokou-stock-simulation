@@ -265,7 +265,7 @@ def validate(
     eff_total = min(float(plan["risk"]["max_total_exposure_pct"]), cap_total)
     eff_single = min(float(plan["risk"]["max_single_pct"]), cap_single)
     max_positions = int(plan["risk"].get("max_positions", 8))
-    max_per_sector = int(plan["entry"].get("max_per_sector", 1))
+    max_per_sector = int(plan["entry"].get("max_per_sector", 2))
     max_daily = int(plan["risk"].get("max_daily_trades", 12))
     day = session.now.date().isoformat()
     daily_count = ledger.daily_trade_count(account_id, day)
