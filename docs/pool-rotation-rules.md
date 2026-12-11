@@ -156,6 +156,19 @@ python3.12 -m papertrader.cli pool list              # 查看三层候选池
 | `test_rotation_persists_and_expires` | 落库与过期失效 |
 | `test_holdings_layer_survives_rotation` | 持仓保护 |
 | `test_core_layer_falls_back_to_universe` | 向后兼容 |
+| `test_plan_max_per_sector_two_allows_two` | 计划 `max_per_sector` 与 `pool.MAX_PER_SECTOR` 一致 |
+
+## 9.1 页面呈现约定
+
+监控页有两个不同的「候选池」区块，**不要混淆**：
+
+| 区块 | 内容 | 是否参与决策 |
+|---|---|---|
+| **候选池（三层）** | 核心层 ∪ 轮动层 ∪ 持仓层 | **是**——引擎实际遍历的就是它 |
+| **入场计划 → 历史候选名单** | 计划文件里的 `universe`（2026-11-18 建池的 20 只） | **否**——只存档追溯 |
+
+历史名单之所以还留着：它是 11-18 建池时的决策依据（每只票的 thesis），删掉会丢失「当初为什么选这些」的上下文。标题已明确标注「已不参与决策」。
+
 
 ## 10. 变更记录
 

@@ -63,10 +63,18 @@ def render_text(data: dict[str, Any]) -> str:
         p = plan["payload"]
         info = data.get("regime") or {}
         effective = info.get("regime") or p["macro"]["regime"]
+        try:
+            from . import pool as pool_mod
+
+            pool_info = pool_mod.summary(int(data["account"]["id"]), p)
+        except Exception:  # noqa: BLE001 - 报告不能因池子异常整体失败
+            pool_info = {}
         lines.append(
             f"入场计划：{p['name']}（{p['plan_id']}）｜宏观 {effective}"
             f"（计划默认 {p['macro']['regime']}，实时 {info.get('live') or '—'}）｜"
-            f"候选 {len(p['universe'])} 只｜评分阈值 {p['entry']['min_score']}"
+            f"候选三层池 {pool_info.get('effective', 0)} 只"
+            f"（核心 {len(pool_info.get('core') or [])} / 轮动 {len(pool_info.get('rotation') or [])} / 持仓 {len(pool_info.get('holdings') or [])}）"
+            f"｜评分阈值 {p['entry']['min_score']}"
         )
     if view["positions"]:
         lines.append("")
@@ -184,15 +192,24 @@ def render_markdown(data: dict[str, Any]) -> str:
             f"- 入场阈值：score ≥ {p['entry']['min_score']}，须站上 MA20，"
             f"RSI6 {p['entry']['min_rsi6']:.0f}~{p['entry']['max_rsi6']:.0f}",
             "",
-            "| 代码 | 名称 | 行业 | 计划权重 | 止损 | 止盈 | 入场逻辑 |",
-            "|---|---|---|---:|---:|---:|---|",
+            f"## 候选池（引擎实际遍历 {pool_info.get('effective', 0)} 只）",
+            "",
+            "| 层 | 代码 | 名称 | 行业 | 评分 | 入池 | 到期 |",
+            "|---|---|---|---|---:|---|---|",
         ]
-        for c in p["universe"]:
-            lines.append(
-                f"| {c['code']} | {c['name']} | {c.get('sector', '')} | {c.get('weight', 1.0):.2f} | "
-                f"{c.get('stop_pct', p['entry']['stop_pct']):.1%} | "
-                f"{c.get('take_pct', p['entry']['take_pct']):.1%} | {c['thesis']} |"
-            )
+        for layer_key, label in (
+            ("rotation", "轮动层"),
+            ("core", "核心层"),
+            ("holdings", "持仓层"),
+        ):
+            for c in pool_info.get(layer_key) or []:
+                score = c.get("score")
+                score_text = f"{float(score):+.2f}" if isinstance(score, (int, float)) else "—"
+                lines.append(
+                    f"| {label} | {c.get('code', '')} | {c.get('name', '')} | "
+                    f"{c.get('sector') or '—'} | {score_text} | "
+                    f"{c.get('entered_on') or '—'} | {c.get('expires_on') or '—'} |"
+                )
 
     lines += ["", "## 最近成交", ""]
     if data["trades"]:

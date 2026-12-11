@@ -406,8 +406,12 @@ def _plan_panel(plan: dict | None, regime_info: dict | None = None) -> str:
     macro = p["macro"]
     risk = p["risk"]
     entry = p["entry"]
+    # 计划文件里的 universe 是 2026-11-18 建池时的历史名单（20 只），
+    # 2026-12-11 起决策不再遍历它——实际候选集是三层池（上方「候选池（三层）」面板）。
+    # 这里仍然列出来只为透明/可追溯，标题必须写明「已不参与决策」。
+    legacy_universe = p.get("universe") or []
     rows = []
-    for c in p["universe"]:
+    for c in legacy_universe:
         rows.append(
             "<tr>"
             f'<td class="left">{_esc(c["code"])}</td>'
@@ -419,6 +423,7 @@ def _plan_panel(plan: dict | None, regime_info: dict | None = None) -> str:
             f'<td class="left">{_esc(c.get("thesis", ""))}</td>'
             "</tr>"
         )
+    core = p.get("core_universe") or []
     return f"""
     <div class="plan-line">
       <div><b>{_esc(p["name"])}</b>（{_esc(p["plan_id"])}）· 状态 {_esc(plan["status"])}</div>
@@ -430,9 +435,11 @@ def _plan_panel(plan: dict | None, regime_info: dict | None = None) -> str:
       最多 {int(risk["max_positions"])} 只，最低现金 {float(risk["min_cash_pct"]):.0%}</div>
       <div>入场阈值：score ≥ {float(entry["min_score"]):.2f} · 站上 MA20 · RSI6 {float(entry["min_rsi6"]):.0f}~{float(entry["max_rsi6"]):.0f}
       · 单轮最多 {int(entry.get("max_candidates_per_round", 3))} 只 · 同行业最多 {int(entry.get("max_per_sector", 2))} 只</div>
+      <div>候选集：<b>三层池</b>（核心层 {len(core)} 只 ∪ 轮动层每日重算 ∪ 持仓层）——见上方「候选池（三层）」面板</div>
     </div>
     <details>
-      <summary>展开候选池（{len(p["universe"])} 只）</summary>
+      <summary>计划文件里的历史候选名单（{len(legacy_universe)} 只，<b>已不参与决策</b>，仅存档追溯）</summary>
+      <div class="hint">2026-11-18 建池时的名单。2026-12-11 起决策改用三层池，此表只用于回看当初为什么选这些票。</div>
       <div class="table-wrap"><table><thead><tr>
       <th class="left">代码</th><th class="left">名称</th><th class="left">行业</th><th>权重</th><th>止损</th><th>止盈</th><th class="left">入场逻辑</th>
       </tr></thead><tbody>{''.join(rows)}</tbody></table></div>

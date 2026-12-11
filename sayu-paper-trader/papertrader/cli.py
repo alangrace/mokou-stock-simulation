@@ -81,8 +81,11 @@ def cmd_plan_load(args) -> int:
         return 2
     ledger.save_plan(int(acc["id"]), plan)
     print(f"✅ 入场计划已加载：{plan['name']}（{plan['plan_id']}）-> {acc['name']}")
-    print(f"   宏观 {plan['macro']['regime']}｜候选 {len(plan['universe'])} 只｜"
+    core_n = len(plan.get("core_universe") or [])
+    legacy_n = len(plan.get("universe") or [])
+    print(f"   宏观 {plan['macro']['regime']}｜核心层 {core_n} 只（计划文件历史名单 {legacy_n} 只，已不参与决策）｜"
           f"阈值 score≥{plan['entry']['min_score']}｜止损 {plan['entry']['stop_pct']:.1%}")
+    print(f"   轮动层由 pool rotate 每日重算；跑 pool list 看当前三层池")
     return 0
 
 
