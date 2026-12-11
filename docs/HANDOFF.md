@@ -109,7 +109,7 @@ BUCKET_FLOORS = {"防御类": 0.25, "中性类": 0.25, "进攻类": 0.25}
 | 熔断线 | 980,000（-2%，Agent 单日） |
 | 轮动层三桶上限 | 防御类 8 / 中性类 12 / 进攻类 16，合计 36，门槛统一 0.25 |
 
-## 7. 定时任务（7 条，全部 active）
+## 7. 定时任务（7 条，全部 active，target 已改为 `new_once`）
 
 | 时间 | 任务 | schedule id |
 |---|---|---|
@@ -120,6 +120,23 @@ BUCKET_FLOORS = {"防御类": 0.25, "中性类": 0.25, "进攻类": 0.25}
 | 工作日 14:45 | 收盘前扫描 | `schedule-b07de742-4169-425f-be27-c15ee7db59aa` |
 | 工作日 15:05 | 收盘快照 + 发布 Pages | `schedule-c9926178-0664-48e2-a330-d97c332612f8` |
 | 每周一 09:00 | 上游周检 | `schedule-f3464ae8-63cd-4bf6-87c2-e972d2039b69` |
+
+> **2026-12-11 迁移：全部 7 条从 `target=session` 改为 `target=new_once`。**
+> 原因：原目标会话 `session-58ad8bf9` 要被归档，而 DSH 归档会话时会调用
+> `workspace/session-stop` → `schedule.stopSessionTasks()`，把指向它的 active 任务**全部删除**。
+> 改成 `new_once` 后任务不再依附任何会话，归档任意会话都不影响。
+>
+> 副作用：任务结果不再出现在主会话里，而是各自投到一个专用会话（首次投递时创建，之后固定复用）。
+> 想找结果就去侧栏对应标题的会话。7 个预留会话 id 见 `~/.dsh/storages/schedule.json`。
+>
+> **注意**：`new_once` 新会话的 cwd 是 workspace 根目录（不是 `sayu-paper-trader/`），
+> 所以每条 prompt 必须以 `cd .../sayu-paper-trader` 开头，否则 `-m papertrader.cli` 会报
+> `ModuleNotFoundError`。已全部补上（上游周检除外，它只用绝对路径）。
+
+> **仍然依赖 Harness 运行**：DSH 定时任务只在 DeepSeek Harness 进程活着时投递，
+> 关机/睡眠会整段跳过且不补发。**目前没有配置开机自启**（`~/Library/LaunchAgents` 无 DSH 项）。
+> 周一要让它自己跑，必须手动打开 App。若要把 DSH 加进登录项：系统设置 → 通用 → 登录项 → 添加
+> `/Applications/DeepSeek Harness.app`（这一步需要你自己点，或用 `osascript` 授权后由 agent 加）。
 
 ## 8. 常用命令（都在 `sayu-paper-trader/` 下跑）
 
