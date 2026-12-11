@@ -1450,19 +1450,134 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(rejected[0]["code"], "600002")
         self.assertIn("门槛", rejected[0]["why"])
 
-    def test_regime_caps_and_floors(self) -> None:
-        """进攻 20/0.20、中性 16/0.25、防御 10/0.30，档位越弱越挑剔。"""
-        self.assertEqual(self.pool.ROTATION_CAPS["进攻"], 20)
-        self.assertEqual(self.pool.ROTATION_CAPS["中性"], 16)
-        self.assertEqual(self.pool.ROTATION_CAPS["防御"], 10)
-        self.assertLess(self.pool.SCORE_FLOORS["进攻"], self.pool.SCORE_FLOORS["中性"])
-        self.assertLess(self.pool.SCORE_FLOORS["中性"], self.pool.SCORE_FLOORS["防御"])
-        scanned = [self._item("60%04d" % i, 0.40) for i in range(100)]
-        for regime, cap in (("进攻", 20), ("中性", 16), ("防御", 10)):
-            picked, _ = self.pool.select_rotation(
-                scanned, regime=regime, equity=1_000_000, single_cap_pct=0.10
-            )
-            self.assertLessEqual(len(picked), cap)
+    def test_bucket_caps_and_floors(self) -> None:
+        """三桶上限 8/12/16（合计 36），门槛统一 0.25。"""
+        self.assertEqual(self.pool.BUCKET_CAPS["防御类"], 8)
+        self.assertEqual(self.pool.BUCKET_CAPS["中性类"], 12)
+        self.assertEqual(self.pool.BUCKET_CAPS["进攻类"], 16)
+        self.assertEqual(sum(self.pool.BUCKET_CAPS.values()), 36)
+        for bucket in ("防御类", "中性类", "进攻类"):
+            self.assertEqual(self.pool.BUCKET_FLOORS[bucket], 0.25)
+
+    def test_bucket_assignment_by_sector_and_atr(self) -> None:
+        """分桶依据：行业属性 + ATR14。防御行业看 2.5%/3.5% 两档，非防御只看 2.5%。"""
+        b = self.pool.bucket_of
+        # 防御性行业：三档都有
+        self.assertEqual(b({"sector": "金融", "atr_pct": 0.020}), "防御类")
+        self.assertEqual(b({"sector": "金融", "atr_pct": 0.030}), "中性类")
+        self.assertEqual(b({"sector": "金融", "atr_pct": 0.040}), "进攻类")
+        # 非防御性行业：没有防御类
+        self.assertEqual(b({"sector": "电子", "atr_pct": 0.020}), "中性类")
+        self.assertEqual(b({"sector": "电子", "atr_pct": 0.040}), "进攻类")
+        # 边界：恰好 2.5% 归防御类，恰好 3.5% 归中性类
+        self.assertEqual(b({"sector": "煤炭", "atr_pct": 0.025}), "防御类")
+        self.assertEqual(b({"sector": "煤炭", "atr_pct": 0.035}), "中性类")
+        # 行业名先经 canonical_sector 收敛
+        self.assertEqual(b({"sector": "银行", "atr_pct": 0.020}), "防御类")
+        self.assertEqual(b({"sector": "交通运输", "atr_pct": 0.020}), "防御类")
+
+    def test_atr_missing_falls_back(self) -> None:
+        """ATR 缺失按 0 处理：防御行业归防御类，非防御行业归中性类，不会整体落选。"""
+        self.assertEqual(self.pool.bucket_of({"sector": "金融"}), "防御类")
+        self.assertEqual(self.pool.bucket_of({"sector": "电子"}), "中性类")
+        picked, _ = self.pool.select_rotation(
+            [self._item("600001", 0.40, sector="金融")],
+            regime="中性", equity=1_000_000, single_cap_pct=0.10,
+        )
+        self.assertEqual(len(picked), 1)
+        self.assertEqual(picked[0]["bucket"], "防御类")
+
+    def test_bucket_caps_count_independently(self) -> None:
+        """三桶各自封顶、互不挤占：防御类 8 只满了，中性类/进攻类仍可入选。
+
+        注意：同行业上限是全局 2 只，所以每个桶内必须用足够多的不同行业，
+        否则测到的是行业上限而不是桶上限。
+        """
+        scanned = []
+        # 12 只防御类：6 个防御性行业 × 2 只（ATR 2%），防御桶上限 8 会截断
+        def_sectors = ["金融", "煤炭", "石化", "食品饮料", "医药", "公用事业"]
+        for i, sector in enumerate(def_sectors):
+            for j in range(2):
+                scanned.append(
+                    self._item("6000%02d" % (i * 2 + j), 0.40, sector=sector, atr_pct=0.02)
+                )
+        # 6 只中性类：3 个非防御行业 × 2 只（ATR 2%），上限 12 不截断
+        neu_sectors = ["电子", "计算机", "传媒"]
+        for i, sector in enumerate(neu_sectors):
+            for j in range(2):
+                scanned.append(
+                    self._item("0020%02d" % (i * 2 + j), 0.40, sector=sector, atr_pct=0.02)
+                )
+        # 6 只进攻类：3 个非防御行业 × 2 只（ATR 5%），上限 16 不截断
+        off_sectors = ["机械设备", "汽车", "电力设备"]
+        for i, sector in enumerate(off_sectors):
+            for j in range(2):
+                scanned.append(
+                    self._item("3000%02d" % (i * 2 + j), 0.40, sector=sector, atr_pct=0.05)
+                )
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10
+        )
+        buckets = {}
+        for item in picked:
+            buckets[item["bucket"]] = buckets.get(item["bucket"], 0) + 1
+        self.assertEqual(buckets["防御类"], 8)   # 被桶上限截断
+        self.assertEqual(buckets["中性类"], 6)   # 未达上限，全进
+        self.assertEqual(buckets["进攻类"], 6)   # 未达上限，全进
+        # 被截断的防御类票，理由是「该桶已达上限」
+        capped = [r for r in rejected if r.get("bucket") == "防御类"]
+        self.assertTrue(any("上限" in r["why"] for r in capped))
+
+    def test_bucket_total_upper_bound(self) -> None:
+        """三桶合计永不超过 36（8+12+16），即使全市场达标票远超。"""
+        scanned = []
+        sectors = ["金融", "电子", "计算机", "化工", "机械", "传媒", "军工", "汽车"]
+        for i in range(300):
+            sector = sectors[i % len(sectors)]
+            atr = 0.02 if i % 3 == 0 else (0.05 if i % 3 == 1 else 0.03)
+            scanned.append(self._item("60%04d" % i, 0.60, sector=sector, atr_pct=atr))
+        picked, _ = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10
+        )
+        self.assertLessEqual(len(picked), 36)
+        counts = {}
+        for item in picked:
+            counts[item["bucket"]] = counts.get(item["bucket"], 0) + 1
+        for bucket, cap in self.pool.BUCKET_CAPS.items():
+            self.assertLessEqual(counts.get(bucket, 0), cap)
+
+    def test_sector_cap_is_global_across_buckets(self) -> None:
+        """同行业上限跨桶共享：金融最多 2 只，按分数高的优先，不会每桶各占 2 只。
+
+        这里特意让「中性类/进攻类的金融票」分数更高：全局计数下它们先占名额，
+        于是防御类的金融票反而被挤出——证明计数是全局的，不是每桶一份。
+        """
+        scanned = [
+            self._item("600003", 0.60, sector="金融", atr_pct=0.03),  # 中性类
+            self._item("600004", 0.55, sector="金融", atr_pct=0.05),  # 进攻类
+            self._item("600001", 0.50, sector="金融", atr_pct=0.02),  # 防御类
+            self._item("600002", 0.49, sector="金融", atr_pct=0.02),  # 防御类
+            self._item("600005", 0.30, sector="电子", atr_pct=0.05),  # 进攻类，别的行业
+        ]
+        picked, rejected = self.pool.select_rotation(
+            scanned, regime="中性", equity=1_000_000, single_cap_pct=0.10
+        )
+        codes = {p["code"] for p in picked}
+        # 金融只进 2 只，且是分数最高的那 2 只（跨桶共享名额）
+        self.assertEqual(len([c for c in codes if c.startswith("60000") and c != "600005"]), 2)
+        self.assertIn("600003", codes)
+        self.assertIn("600004", codes)
+        self.assertNotIn("600001", codes)
+        self.assertNotIn("600002", codes)
+        # 别的行业不受影响
+        self.assertIn("600005", codes)
+        reasons = {r["code"]: r["why"] for r in rejected}
+        self.assertIn("行业", reasons["600001"])
+        self.assertIn("行业", reasons["600002"])
+        # 关键：金融的 2 个名额里，来自不同桶 —— 不是「每桶 2 只」
+        bucket_by_code = {p["code"]: p["bucket"] for p in picked}
+        self.assertEqual(bucket_by_code["600003"], "中性类")
+        self.assertEqual(bucket_by_code["600004"], "进攻类")
 
     def test_sector_cap_limits_same_industry(self) -> None:
         """同一行业最多 2 只，第 3 只被挡。"""

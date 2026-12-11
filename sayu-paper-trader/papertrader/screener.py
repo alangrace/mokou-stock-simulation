@@ -322,6 +322,7 @@ def score_symbols(
                 "above_ma60": bool(ind.get("ma60") and bars[-1].close > ind["ma60"]),
                 "pct_20d": ind.get("pct_20d"),
                 "pos_20d": ind.get("pos_20d"),
+                "atr_pct": ind.get("atr_pct"),
                 "amt20_yi": round(amt20, 2),
                 "reasons": reasons,
             }

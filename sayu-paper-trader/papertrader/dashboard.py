@@ -349,8 +349,9 @@ def _pool_panel(pool_info: dict | None) -> str:
     """三层候选池面板：核心层（人定）/ 轮动层（每日重算）/ 持仓层。"""
     if not pool_info:
         return ''
-    caps = pool_info.get("rotation_caps") or {}
-    floors = pool_info.get("score_floors") or {}
+    caps = pool_info.get("bucket_caps") or {}
+    floors = pool_info.get("bucket_floors") or {}
+    counts = pool_info.get("bucket_counts") or {}
     core = pool_info.get("core") or []
     rotation = pool_info.get("rotation") or []
     holdings = pool_info.get("holdings") or []
@@ -364,6 +365,7 @@ def _pool_panel(pool_info: dict | None) -> str:
                 f'<td class="left">{_esc(str(item.get("code") or ""))}</td>'
                 f'<td class="left">{_esc(str(item.get("name") or ""))}</td>'
                 f'<td class="left">{_esc(str(item.get("sector") or "—"))}</td>'
+                f'<td class="left">{_esc(str(item.get("bucket") or "—"))}</td>'
             )
             if show_score:
                 score = item.get("score")
@@ -372,7 +374,8 @@ def _pool_panel(pool_info: dict | None) -> str:
                 cells += f'<td class="left">{_esc(str(item.get("entered_on") or "—"))}</td>'
                 cells += f'<td class="left">{_esc(str(item.get("expires_on") or "—"))}</td>'
             body.append(f"<tr>{cells}</tr>")
-        head = '<th class="left">代码</th><th class="left">名称</th><th class="left">行业</th>'
+        head = ('<th class="left">代码</th><th class="left">名称</th>'
+                '<th class="left">行业</th><th class="left">桶</th>')
         if show_score:
             head += "<th>评分</th>"
         if show_expiry:
@@ -382,13 +385,16 @@ def _pool_panel(pool_info: dict | None) -> str:
             "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div>"
         )
 
-    cap_text = " / ".join(f"{k} {v}" for k, v in caps.items())
+    cap_text = " / ".join(
+        f"{k} {counts.get(k, 0)}/{v}" for k, v in caps.items()
+    )
     floor_text = " / ".join(f"{k} {v:.2f}" for k, v in floors.items())
+    total_cap = sum(caps.values()) if caps else 0
     return f"""
     <details open>
       <summary>三层候选池（引擎实际遍历 {int(pool_info.get("effective") or 0)} 只）</summary>
-      <div class="hint">轮动层数量上限：{_esc(cap_text)}（<b>上限不是目标</b>，达标不足就少进，绝不降门槛凑数）
-      ｜分数门槛：{_esc(floor_text)}｜同行业最多 {int(pool_info.get("max_per_sector") or 2)} 只</div>
+      <div class="hint">轮动层三桶并存（<b>上限不是目标</b>，达标不足就少进，绝不降门槛凑数）：{_esc(cap_text)}
+      ，合计上限 {total_cap}｜分数门槛：{_esc(floor_text)}｜同行业最多 {int(pool_info.get("max_per_sector") or 2)} 只（跨桶全局计数）</div>
       <h4>轮动层 {len(rotation)} 只（每日重算，20 个交易日后自动出池重新竞标）</h4>
       {table(rotation, show_score=True, show_expiry=True)}
       <h4>核心层 {len(core)} 只（人定，不轮动）</h4>

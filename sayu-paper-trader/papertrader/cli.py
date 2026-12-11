@@ -577,19 +577,24 @@ def cmd_pool_rotate(args) -> int:
     )
 
     tag = "dry-run" if args.dry_run else "已写库"
+    counts = result.get("bucket_counts") or {}
+    bucket_text = " / ".join(
+        f"{b} {counts.get(b, 0)}/{cap}" for b, cap in (result.get("bucket_caps") or {}).items()
+    )
     print(
         f"候选池轮动[{tag}] {result['day']}｜{regime}档"
-        f"｜上限 {result['cap']} 只，门槛 {result['floor']:.2f}"
+        f"｜三桶上限 {result['cap']} 只（{bucket_text}）"
     )
     print(
         f"扫描 {data['scanned']} 只 → 粗筛 {data['coarse']} 只"
         f" → 达标 {result['eligible']} 只 → 入选 {len(result['picked'])} 只"
     )
     print()
-    print(f"{'#':<3}{'code':<7}{'name':<10}{'sector':<8}{'score':>7}{'入池':>12}{'到期':>12}")
+    print(f"{'#':<3}{'code':<7}{'name':<10}{'sector':<8}{'桶':<7}{'score':>7}{'入池':>12}{'到期':>12}")
     for i, item in enumerate(result["picked"], 1):
         print(
             f"{i:<3}{item['code']:<7}{item['name']:<10}{item['sector']:<8}"
+            f"{item.get('bucket', '-'):<7}"
             f"{item['score']:>+7.2f}{item['entered_on']:>12}{item['expires_on']:>12}"
         )
     if result["added"]:
@@ -619,7 +624,18 @@ def cmd_pool_list(args) -> int:
     data = pool.summary(account_id, plan)
 
     print(f"候选池三层（引擎实际遍历 {data['effective']} 只）")
-    print(f"  数量上限 {data['rotation_caps']}｜分数门槛 {data['score_floors']}")
+    caps = data.get("bucket_caps") or {}
+    floors = data.get("bucket_floors") or {}
+    print(
+        "  三桶上限 "
+        + " / ".join(f"{b} {c}" for b, c in caps.items())
+        + "（合计 "
+        + str(sum(caps.values()))
+        + "）"
+        + "｜门槛 "
+        + "/".join(f"{v:.2f}" for v in floors.values())
+        + f"｜同行业最多 {data.get('max_per_sector', 2)} 只（跨桶全局）"
+    )
     print()
     for layer, items in (
         (pool.LAYER_CORE, data["core"]),
@@ -631,8 +647,10 @@ def cmd_pool_list(args) -> int:
             score = item.get("score")
             score_text = f"{float(score):+.2f}" if score is not None else "  —  "
             extra = ""
+            if item.get("bucket"):
+                extra += f" [{item['bucket']}]"
             if item.get("expires_on"):
-                extra = f" 入池 {item.get('entered_on') or '-'} 到期 {item['expires_on']}"
+                extra += f" 入池 {item.get('entered_on') or '-'} 到期 {item['expires_on']}"
             print(
                 f"  {item['code']} {item.get('name', ''):<8}"
                 f" {(item.get('sector') or '-'):<6} {score_text}{extra}"

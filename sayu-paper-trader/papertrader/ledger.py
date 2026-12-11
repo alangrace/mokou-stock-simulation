@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS pool_state (
     code TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
     layer TEXT NOT NULL,
+    bucket TEXT NOT NULL DEFAULT '',
     sector TEXT NOT NULL DEFAULT '',
     score REAL NOT NULL DEFAULT 0,
     entered_on TEXT NOT NULL DEFAULT '',
@@ -220,6 +221,9 @@ def init_db() -> None:
         trade_cols = {row["name"] for row in conn.execute("PRAGMA table_info(trade)")}
         if "source" not in trade_cols:
             conn.execute("ALTER TABLE trade ADD COLUMN source TEXT NOT NULL DEFAULT 'rule'")
+        pool_cols = {row["name"] for row in conn.execute("PRAGMA table_info(pool_state)")}
+        if pool_cols and "bucket" not in pool_cols:
+            conn.execute("ALTER TABLE pool_state ADD COLUMN bucket TEXT NOT NULL DEFAULT ''")
 
 
 @contextmanager

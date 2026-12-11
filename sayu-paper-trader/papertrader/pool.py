@@ -16,13 +16,18 @@
 
 ## 轮动规则（全部可审计）
 
-1. 数量上限（不是目标）：进攻 20 / 中性 16 / 防御 10。
-   min(上限, 达标数)——达标不够就有几只算几只，**绝不降门槛凑数**。
-2. 分数门槛：进攻 >=0.20 / 中性 >=0.25 / 防御 >=0.30（档位越弱越挑剔）。
+1. **三桶并存**（不是按档位取其一）：每只票按「行业属性 + ATR14」归入
+   防御类 / 中性类 / 进攻类，各桶**独立计数、独立封顶** 8 / 12 / 16（合计上限 36）。
+   min(桶上限, 该桶达标数)——达标不够就有几只算几只，**绝不降门槛凑数**。
+   - 防御类 = 防御性行业 且 ATR <= 2.5%
+   - 中性类 = 防御性行业 ATR 2.5%~3.5%，或非防御行业 ATR <= 2.5%
+   - 进攻类 = 非防御行业 ATR > 2.5%，或防御性行业 ATR > 3.5%
+2. 分数门槛：三桶统一 >= 0.25。
 3. 入场硬条件：站上 MA20、30 <= RSI6 <= 75、20 日区间 <=90%、日均成交额 >=3 亿。
-4. 同行业上限：轮动层内同一行业最多 2 只。
+4. 同行业上限：轮动层内同一行业最多 2 只，**跨桶全局计数**（与引擎口径一致，防死票）。
 5. 可买性过滤：一手金额 > 单票上限 的票不进轮动层（买不起等于无效候选）。
 6. 行业必须已知：没有行业映射的票不进轮动层（否则同行业上限失效）。
+7. 宏观档位**不决定轮动层容量**；仅当档位为「防御」时，只从防御性行业选。
 
 ## 出池规则
 
@@ -48,10 +53,21 @@ LAYER_HOLD = "持仓层"
 LAYER_CORE = "核心层"
 LAYER_ROTATE = "轮动层"
 
-# 数量上限：是上限不是目标，达标不足就有几只算几只
-ROTATION_CAPS: dict[str, int] = {"进攻": 20, "中性": 16, "防御": 10}
-# 分数门槛：档位越弱越挑剔
-SCORE_FLOORS: dict[str, float] = {"进攻": 0.20, "中性": 0.25, "防御": 0.30}
+# 三桶并存：每只票按自己的风险属性归桶，各桶独立计数、独立封顶
+BUCKET_DEFENSIVE = "防御类"
+BUCKET_NEUTRAL = "中性类"
+BUCKET_OFFENSIVE = "进攻类"
+BUCKET_ORDER = (BUCKET_DEFENSIVE, BUCKET_NEUTRAL, BUCKET_OFFENSIVE)
+
+# 各桶数量上限：是上限不是目标，达标不足就有几只算几只（合计上限 36）
+BUCKET_CAPS: dict[str, int] = {BUCKET_DEFENSIVE: 8, BUCKET_NEUTRAL: 12, BUCKET_OFFENSIVE: 16}
+# 各桶分数门槛：三桶当前统一 0.25
+BUCKET_FLOORS: dict[str, float] = {BUCKET_DEFENSIVE: 0.25, BUCKET_NEUTRAL: 0.25, BUCKET_OFFENSIVE: 0.25}
+
+# 分桶阈值（ATR14，小数口径，0.025 = 2.5%）
+ATR_LOW = 0.025
+ATR_HIGH = 0.035
+
 MAX_PER_SECTOR = 2
 EXPIRY_TRADING_DAYS = 20
 HARD_EXIT_PCT20 = -15.0
@@ -61,6 +77,31 @@ HARD_EXIT_PCT20 = -15.0
 DEFENSIVE_SECTORS = frozenset(
     {"金融", "煤炭", "石化", "食品饮料", "医药", "公用事业", "建筑", "交运", "有色", "钢铁", "农业"}
 )
+
+
+def bucket_of(item: dict) -> str:
+    """按「行业属性 + ATR14」把一只票归入防御类/中性类/进攻类。
+
+    | 桶 | 判定 |
+    |---|---|
+    | 防御类 | 防御性行业 且 ATR <= 2.5% |
+    | 中性类 | 防御性行业 ATR 2.5%~3.5%，或非防御行业 ATR <= 2.5% |
+    | 进攻类 | 非防御行业 ATR > 2.5%，或防御性行业 ATR > 3.5% |
+
+    ATR 缺失按 0 处理（视为低波动），保证老数据/回放不会整体落选。
+    """
+    sector = canonical_sector(item.get("sector"))
+    atr = item.get("atr_pct")
+    atr = float(atr) if isinstance(atr, (int, float)) and not isinstance(atr, bool) else 0.0
+    defensive = sector in DEFENSIVE_SECTORS
+    if defensive:
+        if atr <= ATR_LOW:
+            return BUCKET_DEFENSIVE
+        if atr <= ATR_HIGH:
+            return BUCKET_NEUTRAL
+        return BUCKET_OFFENSIVE
+    return BUCKET_NEUTRAL if atr <= ATR_LOW else BUCKET_OFFENSIVE
+
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -111,19 +152,29 @@ def load_state(account_id: int) -> dict[str, dict]:
 
 
 def _write_rows(account_id: int, items: list[dict], layer: str, stamp: str) -> None:
+    """写入某一层的行。
+
+    `pool_state` 的主键是 `(account_id, code)`，一只票只存一行。而一只票可以同时属于
+    核心层和持仓层（例如 600276 恒瑞医药既在 core_universe、也已买入）。因此按
+    **优先级 持仓层 > 核心层 > 轮动层** 写入，最后写的那层胜出，表里留下的是「最高层」。
+    这是设计如此，不是数据丢失：`summary()` 的核心层来自 `core_layer(plan)`（计划文件），
+    不依赖本表，所以页面上的「核心层 8 只」始终是准的。
+    """
     with ledger.tx() as conn:
         conn.execute("DELETE FROM pool_state WHERE account_id = ? AND layer = ?", (account_id, layer))
         for item in items:
             conn.execute(
-                "INSERT INTO pool_state(account_id, code, name, layer, sector, score, "
+                "INSERT INTO pool_state(account_id, code, name, layer, bucket, sector, score, "
                 "entered_on, expires_on, reason, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(account_id, code) DO UPDATE SET name=excluded.name, "
-                "layer=excluded.layer, sector=excluded.sector, score=excluded.score, "
+                "layer=excluded.layer, bucket=excluded.bucket, sector=excluded.sector, "
+                "score=excluded.score, "
                 "entered_on=excluded.entered_on, expires_on=excluded.expires_on, "
                 "reason=excluded.reason, updated_at=excluded.updated_at",
                 (
                     account_id, item["code"], item.get("name", ""), layer,
+                    item.get("bucket", ""),
                     item.get("sector", ""), round(_num(item.get("score")), 4),
                     item.get("entered_on", ""), item.get("expires_on", ""),
                     item.get("reason", ""), stamp,
@@ -250,18 +301,23 @@ def select_rotation(
 ) -> tuple[list[dict], list[dict]]:
     """从打分结果里选出轮动层。返回 (入选列表, 被淘汰明细)。
 
-    规则见模块 docstring：数量上限不是目标、达标不足就少进、绝不降门槛凑数。
+    三桶并存（防御类/中性类/进攻类），每只票按行业+ATR 归桶：
+    - 各桶独立计数、独立封顶（8 / 12 / 16，合计上限 36）；
+    - 同行业上限 **全局跨桶** 计数（与引擎 entry.max_per_sector 口径一致，防死票）；
+    - 上限不是目标，达标不足就少进，绝不降门槛凑数；
+    - 桶之间按评分从高到低竞争行业名额，结果确定、可复现。
+
+    规则见模块 docstring 与 docs/pool-rotation-rules.md。
     """
     today = day or _today()
     keep = keep or {}
     exclude = exclude or set()
-    cap = ROTATION_CAPS.get(regime, ROTATION_CAPS["中性"])
-    floor = SCORE_FLOORS.get(regime, SCORE_FLOORS["中性"])
     single_cap = equity * single_cap_pct
 
     picked: list[dict] = []
     rejected: list[dict] = []
-    sector_count: dict[str, int] = {}
+    sector_count: dict[str, int] = {}   # 全局跨桶计数
+    bucket_count: dict[str, int] = {b: 0 for b in BUCKET_ORDER}
 
     ordered = sorted(scored, key=lambda x: _num(x.get("score")), reverse=True)
     for item in ordered:
@@ -269,34 +325,48 @@ def select_rotation(
         score = _num(item.get("score"))
         sector = canonical_sector(item.get("sector"))
         price = _num(item.get("price"))
+        bucket = bucket_of(item)
+        floor = BUCKET_FLOORS[bucket]
+        cap = BUCKET_CAPS[bucket]
 
         if code in exclude:
-            rejected.append({**item, "why": "已持仓或已在核心层"})
+            rejected.append({**item, "bucket": bucket, "why": "已持仓或已在核心层"})
             continue
         if not sector:
-            rejected.append({**item, "why": "行业未知（同行业上限会失效）"})
+            rejected.append({**item, "bucket": bucket, "why": "行业未知（同行业上限会失效）"})
             continue
         if regime == "防御" and sector not in DEFENSIVE_SECTORS:
-            rejected.append({**item, "why": f"防御档只选防御性行业（{sector} 不属于）"})
+            rejected.append(
+                {**item, "bucket": bucket, "why": f"防御档只选防御性行业（{sector} 不属于）"}
+            )
             continue
         if _hard_exit(item):
             pct = _num(item.get("pct_20d"))
-            rejected.append({**item, "why": f"硬出池：跌破 MA60 且 20 日 {pct:+.1f}%"})
+            rejected.append(
+                {**item, "bucket": bucket, "why": f"硬出池：跌破 MA60 且 20 日 {pct:+.1f}%"}
+            )
             continue
         if score < floor:
-            rejected.append({**item, "why": f"评分 {score:+.2f} < {regime}档门槛 {floor:.2f}"})
+            rejected.append(
+                {**item, "bucket": bucket, "why": f"评分 {score:+.2f} < {bucket}门槛 {floor:.2f}"}
+            )
             continue
         if price > 0 and price * 100 > single_cap:
             rejected.append(
-                {**item, "why": f"一手 {price * 100:,.0f} 元 > 单票上限 {single_cap:,.0f} 元"}
+                {**item, "bucket": bucket,
+                 "why": f"一手 {price * 100:,.0f} 元 > 单票上限 {single_cap:,.0f} 元"}
             )
             continue
         if sector_count.get(sector, 0) >= MAX_PER_SECTOR:
-            rejected.append({**item, "why": f"行业 {sector} 已达上限 {MAX_PER_SECTOR} 只"})
-            continue
-        if len(picked) >= cap:
             rejected.append(
-                {**item, "why": f"轮动层已达 {regime}档上限 {cap} 只（达标数超过上限）"}
+                {**item, "bucket": bucket,
+                 "why": f"行业 {sector} 已达上限 {MAX_PER_SECTOR} 只（跨桶全局计数）"}
+            )
+            continue
+        if bucket_count[bucket] >= cap:
+            rejected.append(
+                {**item, "bucket": bucket,
+                 "why": f"{bucket}已达上限 {cap} 只（该桶达标数超过上限）"}
             )
             continue
 
@@ -307,26 +377,32 @@ def select_rotation(
         expires_on = _add_trading_days(entered_on, EXPIRY_TRADING_DAYS)
         rsi = _num(item.get("rsi6"))
         pct20 = _num(item.get("pct_20d"))
+        atr = _num(item.get("atr_pct"))
         picked.append(
             {
                 "code": code,
                 "name": str(item.get("name") or previous.get("name") or ""),
                 "sector": sector,
                 "layer": LAYER_ROTATE,
+                "bucket": bucket,
                 "weight": 1.0,
                 "defensive": sector in DEFENSIVE_SECTORS,
                 "thesis": (
-                    f"{regime}档轮动入选：评分 {score:+.2f}，RSI6 {rsi:.0f}，"
-                    f"20 日 {pct20:+.1f}%"
+                    f"{bucket}轮动入选：评分 {score:+.2f}，RSI6 {rsi:.0f}，"
+                    f"ATR {atr:.1%}，20 日 {pct20:+.1f}%"
                 ),
                 "score": round(score, 4),
                 "price": price,
+                "atr_pct": round(atr, 5),
                 "entered_on": entered_on,
                 "expires_on": expires_on,
-                "reason": f"{regime}档轮动；评分 {score:+.2f} >= {floor:.2f}",
+                "reason": (
+                    f"{bucket}；评分 {score:+.2f} >= {floor:.2f}；ATR {atr:.1%}"
+                ),
             }
         )
         sector_count[sector] = sector_count.get(sector, 0) + 1
+        bucket_count[bucket] += 1
     return picked, rejected
 
 
@@ -404,7 +480,6 @@ def rotate(
     }
     core_codes = {item["code"] for item in core_layer(plan)}
     exclude = held | core_codes
-    floor = SCORE_FLOORS.get(regime, SCORE_FLOORS["中性"])
 
     picked, rejected = select_rotation(
         scanned,
@@ -416,6 +491,11 @@ def rotate(
         exclude=exclude,
     )
 
+    bucket_counts = {b: 0 for b in BUCKET_ORDER}
+    for item in picked:
+        bucket_counts[str(item.get("bucket") or bucket_of(item))] += 1
+    total_cap = sum(BUCKET_CAPS.values())
+
     before = set(previous)
     after = {item["code"] for item in picked}
     n_added = len(after - before)
@@ -423,10 +503,15 @@ def rotate(
     result = {
         "day": day.isoformat(),
         "regime": regime,
-        "cap": ROTATION_CAPS.get(regime, ROTATION_CAPS["中性"]),
-        "floor": floor,
+        "cap": total_cap,
+        "bucket_caps": dict(BUCKET_CAPS),
+        "bucket_floors": dict(BUCKET_FLOORS),
+        "bucket_counts": bucket_counts,
+        "floor": min(BUCKET_FLOORS.values()),
         "scanned": len(scanned),
-        "eligible": len([x for x in scanned if _num(x.get("score")) >= floor]),
+        "eligible": len(
+            [x for x in scanned if _num(x.get("score")) >= BUCKET_FLOORS[bucket_of(x)]]
+        ),
         "picked": picked,
         "added": sorted(after - before),
         "removed": sorted(before - after),
@@ -448,6 +533,8 @@ def rotate(
                     "day": day.isoformat(),
                     "regime": regime,
                     "cap": result["cap"],
+                    "bucket_caps": result["bucket_caps"],
+                    "bucket_counts": bucket_counts,
                     "picked": [x["code"] for x in picked],
                     "added": result["added"],
                     "removed": result["removed"],
@@ -479,13 +566,22 @@ def summary(account_id: int, plan: dict) -> dict:
         if str(row.get("layer")) == LAYER_ROTATE
     ]
     rotate.sort(key=lambda r: -_num(r.get("score")))
+    bucket_counts = {b: 0 for b in BUCKET_ORDER}
+    for row in rotate:
+        bucket = str(row.get("bucket") or "") or bucket_of(row)
+        if bucket in bucket_counts:
+            bucket_counts[bucket] += 1
     held_codes = {str(p["code"]) for p in positions}
     return {
         "core": core,
         "rotation": rotate,
         "holdings": holds,
-        "rotation_caps": ROTATION_CAPS,
-        "score_floors": SCORE_FLOORS,
+        "bucket_caps": dict(BUCKET_CAPS),
+        "bucket_floors": dict(BUCKET_FLOORS),
+        "bucket_counts": bucket_counts,
+        "rotation_caps": dict(BUCKET_CAPS),
+        "score_floors": dict(BUCKET_FLOORS),
+        "max_per_sector": MAX_PER_SECTOR,
         "effective": len({item["code"] for item in core + holds + rotate}),
         "rotation_unheld": [r for r in rotate if str(r["code"]) not in held_codes],
     }
