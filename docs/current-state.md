@@ -288,3 +288,4 @@ python3.12 -m papertrader.cli pool list    # 查看三层候选池
   - `dashboard.build` 把全量快照以 JSON 内嵌进静态页，新增 `_equity_script` 纯前端按日期过滤重绘 SVG（含 5 条网格线、折线、圆点、起止日期、区间净值变化），并渲染日期输入 + 应用 / 近 1 月 / 近 3 月 / 全部按钮 + 区间摘要；
   - 默认最新一个月（最新快照日往前 30 天），区间写进 URL query（`?start=&end=`），meta refresh 30 秒自动刷新不清选择；只填结束日期时开始自动取结束前 30 天，开始>结束自动交换；服务端仍渲染默认窗口的 SVG 作无 JS 兜底；
   - 测试 110 → **113**（新增 `tests/test_equity_range.py`：全量快照、内嵌 JSON 与边界、build 控件与默认窗口）；另用 Node 对生成页内嵌 JS 做语法检查与 5 种区间场景模拟（默认/自定义/全部/仅结束/空区间）通过。
+- 2026-12-25 15:00 修复「点应用/全部没变化」：原实现靠 `location.replace(url?start=&end=)` 重载来切区间，`file://` 与内嵌预览会丢 query 或跳不动，等于点了没反应。改为**点击即前端重绘**（`choose` → `render` + 高亮快捷按钮），再尽力用 `history.replaceState` 写 URL query、用 localStorage 兜底，30 秒 meta refresh 后仍能恢复；两条持久化都 try/catch 包住，任何环境失败也不影响点击生效。Node 模拟真实点击验证：默认 19 个 → 全部 23 个 → 应用自定义 6 个 → 近 1 月回到 19 个，且 URL/localStorage 双写、刷新恢复均通过；`test_equity_range.py` 增加「不得重载、必须即时重绘」的静态断言。

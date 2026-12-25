@@ -58,6 +58,12 @@ class EquityRangeTests(unittest.TestCase):
         self.assertIn('eq-apply', script)
         self.assertIn('data-range', script)
         self.assertNotIn("__SNAPS__", script)
+        # 点击必须即时重绘，不能靠带 query 的重载（file:// / 内嵌预览会丢 query）
+        self.assertNotIn("location.replace", script)
+        self.assertIn("function choose", script)
+        self.assertIn("render(n[0], n[1])", script)
+        self.assertIn("history.replaceState", script)
+        self.assertIn("localStorage", script)
 
     def test_build_renders_controls_and_default_window(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="sayu-equity-html-"))

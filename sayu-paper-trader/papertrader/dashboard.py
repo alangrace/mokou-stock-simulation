@@ -178,8 +178,9 @@ def _equity_script(
 ) -> str:
     """把全量快照嵌进静态页，前端按开始/结束日期过滤重绘净值曲线。
 
-    区间写进 URL query（file:// 也能用），这样 meta refresh 的 30 秒自动刷新
-    不会把用户的日期选择清掉。
+    点击按钮直接重绘（不重载页面，避免 file:// / 内嵌预览丢 query）；
+    再尽力把区间写进 URL query 与 localStorage，使 meta refresh 的 30 秒
+    自动刷新后仍能恢复选择。
     """
     payload = [
         {"d": str(s["trade_date"]), "v": round(float(s["total_equity"]), 2),
@@ -266,11 +267,20 @@ def _equity_script(
       "（" + (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%）</b></span>";
   }
 
-  function go(s, e, useDefault) {
-    var u = new URL(location.href);
-    if (useDefault) { u.searchParams.delete("start"); u.searchParams.delete("end"); }
-    else { u.searchParams.set("start", s); u.searchParams.set("end", e); }
-    location.replace(u.toString());
+  var KEY = "mokou_equity_range";
+  // 只做"尽力持久化"：不重载页面。file:// / 内嵌预览对带 query 的 URL 支持不一，
+  // 所以点击时必须先即时重绘，再尝试 URL 与 localStorage 让 30 秒自动刷新后能恢复。
+  function persist(s, e, useDefault) {
+    try {
+      var u = new URL(location.href);
+      if (useDefault) { u.searchParams.delete("start"); u.searchParams.delete("end"); }
+      else { u.searchParams.set("start", s); u.searchParams.set("end", e); }
+      history.replaceState(null, "", u.toString());
+    } catch (err) {}
+    try {
+      if (useDefault) localStorage.removeItem(KEY);
+      else localStorage.setItem(KEY, s + "|" + e);
+    } catch (err) {}
   }
   function normalized(a, b) {
     if (!a && !b) return null;
@@ -280,24 +290,47 @@ def _equity_script(
     return [a, b];
   }
 
+  var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-range]"));
+  function markActive(s, e) {
+    var range = s + "|" + e;
+    buttons.forEach(function (btn) {
+      var r = btn.getAttribute("data-range");
+      var target = r === "1m" ? DEF_START + "|" + LATEST :
+        r === "3m" ? START_3M + "|" + LATEST : EARLIEST + "|" + LATEST;
+      if (target === range) btn.classList.add("active");
+      else btn.classList.remove("active");
+    });
+  }
+  function choose(s, e, useDefault) {
+    var n = useDefault ? [DEF_START, LATEST] : (normalized(s, e) || [DEF_START, LATEST]);
+    render(n[0], n[1]);
+    markActive(n[0], n[1]);
+    persist(n[0], n[1], useDefault);
+  }
+
   var p = new URLSearchParams(location.search);
   var picked = normalized(p.get("start") || "", p.get("end") || "");
+  if (!picked) {
+    try {
+      var stored = localStorage.getItem(KEY) || "";
+      if (stored) { var parts = stored.split("|"); picked = normalized(parts[0] || "", parts[1] || ""); }
+    } catch (err) {}
+  }
   var s = picked ? picked[0] : DEF_START, e = picked ? picked[1] : LATEST;
   render(s, e);
-  var range = s + "|" + e;
+  markActive(s, e);
   Array.prototype.forEach.call(document.querySelectorAll("[data-range]"), function (btn) {
     var r = btn.getAttribute("data-range");
-    var target = r === "1m" ? DEF_START + "|" + LATEST :
-      r === "3m" ? START_3M + "|" + LATEST : EARLIEST + "|" + LATEST;
-    if (target === range) btn.classList.add("active");
+    var target = (r === "1m" ? DEF_START + "|" + LATEST :
+      r === "3m" ? START_3M + "|" + LATEST : EARLIEST + "|" + LATEST).split("|");
     btn.addEventListener("click", function () {
-      if (r === "1m") go("", "", true);
-      else go(target.split("|")[0], target.split("|")[1], false);
+      if (r === "1m") choose("", "", true);
+      else choose(target[0], target[1], false);
     });
   });
   document.getElementById("eq-apply").addEventListener("click", function () {
     var n = normalized(startEl.value, endEl.value);
-    if (!n) go("", "", true); else go(n[0], n[1], false);
+    if (!n) choose("", "", true); else choose(n[0], n[1], false);
   });
 })();
 </script>"""
