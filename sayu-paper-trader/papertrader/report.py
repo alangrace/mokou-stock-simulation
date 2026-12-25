@@ -39,6 +39,8 @@ def collect(account_name: str, market: MarketClient | None = None) -> dict[str, 
         "decisions": ledger.recent_decisions(int(account["id"]), limit=25),
         "broadcasts": ledger.recent_broadcasts(int(account["id"]), limit=20),
         "snapshots": ledger.snapshots(int(account["id"]), limit=10),
+        # 净值曲线要能选任意历史区间，静态页需要全量快照（其余面板仍用上面 10 条）
+        "snapshots_all": ledger.snapshots(int(account["id"]), limit=100000),
         "regime": regime_info,
     }
 

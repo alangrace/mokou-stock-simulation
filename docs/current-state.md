@@ -283,3 +283,8 @@ python3.12 -m papertrader.cli pool list    # 查看三层候选池
   - 测试 94 → **110**（新增 `tests/test_exit_alignment.py` 16 条：逐票档位/ATR/评分/覆盖、99.5% 容差与证据、策略层半仓/全平、模式硬止损、回撤熔断、强卖、T+1、自动 macro_tighten 与冷却）；`unittest discover -s tests` 全绿。
 - 15:05 发布依赖 Harness 运行；要每天必推需加 launchd/cron。
 - 公开仓库隐私风险未处理；如不能接受，改私有/脱敏。
+- 2026-12-25 14:50 净值曲线加「开始/结束日期」区间选择（用户要求）：
+  - `report.collect` 增 `snapshots_all`（全量快照，limit=100000），其余面板仍用最近 10 条；
+  - `dashboard.build` 把全量快照以 JSON 内嵌进静态页，新增 `_equity_script` 纯前端按日期过滤重绘 SVG（含 5 条网格线、折线、圆点、起止日期、区间净值变化），并渲染日期输入 + 应用 / 近 1 月 / 近 3 月 / 全部按钮 + 区间摘要；
+  - 默认最新一个月（最新快照日往前 30 天），区间写进 URL query（`?start=&end=`），meta refresh 30 秒自动刷新不清选择；只填结束日期时开始自动取结束前 30 天，开始>结束自动交换；服务端仍渲染默认窗口的 SVG 作无 JS 兜底；
+  - 测试 110 → **113**（新增 `tests/test_equity_range.py`：全量快照、内嵌 JSON 与边界、build 控件与默认窗口）；另用 Node 对生成页内嵌 JS 做语法检查与 5 种区间场景模拟（默认/自定义/全部/仅结束/空区间）通过。

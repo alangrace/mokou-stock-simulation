@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import html
 import json
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from . import ledger, macro, report
@@ -79,6 +79,13 @@ details { margin-top: 10px; }
 summary { cursor: pointer; color: var(--accent); font-size: 13px; }
 .footer { color: var(--muted); font-size: 12px; line-height: 1.7; margin-top: 8px; }
 .mono { font-variant-numeric: tabular-nums; }
+.range-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.range-bar label { color: var(--muted); font-size: 12px; }
+.range-bar input[type="date"] { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; font-size: 13px; color-scheme: dark; }
+.range-bar .btn { padding: 7px 11px; font-size: 12px; }
+.range-bar .btn.active { border-color: var(--accent); color: var(--accent); }
+.range-info { color: var(--muted); font-size: 12px; margin-top: 8px; }
+.range-info b { color: var(--text); }
 @media (max-width: 1100px) { .cards { grid-template-columns: repeat(3, 1fr); } .grid { grid-template-columns: 1fr; } }
 @media (max-width: 640px) { body { padding: 14px; } .cards { grid-template-columns: repeat(2, 1fr); } }
 """
@@ -159,6 +166,147 @@ def _equity_svg(snapshots: list[dict]) -> str:
       <text x="{width-pad}" y="{pad-14}" fill="#93a4c3" font-size="11" text-anchor="end">单位：元</text>
     </svg>
     """
+
+
+def _equity_script(
+    snapshots_all: list[dict],
+    *,
+    default_start: str,
+    start_3m: str,
+    earliest: str,
+    latest: str,
+) -> str:
+    """把全量快照嵌进静态页，前端按开始/结束日期过滤重绘净值曲线。
+
+    区间写进 URL query（file:// 也能用），这样 meta refresh 的 30 秒自动刷新
+    不会把用户的日期选择清掉。
+    """
+    payload = [
+        {"d": str(s["trade_date"]), "v": round(float(s["total_equity"]), 2),
+         "p": round(float(s.get("day_pnl") or 0.0), 2)}
+        for s in sorted(snapshots_all, key=lambda s: s["trade_date"])
+    ]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    tmpl = """<script>
+(function () {
+  var SNAPS = __SNAPS__;
+  var DEF_START = "__DEFAULT_START__", START_3M = "__START_3M__";
+  var EARLIEST = "__EARLIEST__", LATEST = "__LATEST__";
+  var startEl = document.getElementById("eq-start");
+  var endEl = document.getElementById("eq-end");
+  var chart = document.getElementById("eq-chart");
+  var info = document.getElementById("eq-info");
+  if (!chart) return;
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) {
+    return c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : "&quot;"; }); }
+  function minusDays(d, n) { var t = new Date(d + "T00:00:00Z");
+    t.setUTCDate(t.getUTCDate() - n); return t.toISOString().slice(0, 10); }
+  function fmt(v) { return Number(v).toLocaleString("zh-CN",
+    {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
+  function signed(v) { return (v >= 0 ? "+" : "") + fmt(v); }
+
+  function render(s, e) {
+    var rows = SNAPS.filter(function (x) { return x.d >= s && x.d <= e; });
+    startEl.value = s; endEl.value = e;
+    var label = esc(s) + " ~ " + esc(e);
+    if (!rows.length) {
+      chart.innerHTML = '<div class="empty">所选区间（' + label + '）没有净值快照</div>';
+      info.innerHTML = "共 <b>0</b> 个快照 · " + label;
+      return;
+    }
+    if (rows.length === 1) {
+      chart.innerHTML = '<div class="empty">仅 1 个快照：' + esc(rows[0].d) +
+        ' · 总资产 ' + fmt(rows[0].v) + ' · 当日 ' + signed(rows[0].p) + '</div>';
+      info.innerHTML = "共 <b>1</b> 个快照 · " + label;
+      return;
+    }
+    var width = 900, height = 260, pad = 42;
+    var values = rows.map(function (x) { return x.v; });
+    var lo = Math.min.apply(null, values), hi = Math.max.apply(null, values);
+    if (hi === lo) hi = lo + 1;
+    var span = hi - lo;
+    lo -= span * 0.08; hi += span * 0.08;
+    var innerW = width - pad * 2, innerH = height - pad * 2;
+    var pts = [], i;
+    for (i = 0; i < values.length; i++) {
+      var x = pad + innerW * i / (values.length - 1);
+      var y = pad + innerH - (values[i] - lo) / (hi - lo) * innerH;
+      pts.push([x, y]);
+    }
+    var grid = [];
+    for (i = 0; i < 5; i++) {
+      var gy = pad + innerH * i / 4, gv = hi - (hi - lo) * i / 4;
+      grid.push('<line x1="' + pad + '" y1="' + gy.toFixed(1) + '" x2="' +
+        (width - pad) + '" y2="' + gy.toFixed(1) + '" stroke="#24304d" stroke-width="1"/>' +
+        '<text x="8" y="' + (gy + 4).toFixed(1) + '" fill="#93a4c3" font-size="11">' +
+        Math.round(gv).toLocaleString("zh-CN") + '</text>');
+    }
+    var color = values[values.length - 1] >= values[0] ? "#22c55e" : "#ef4444";
+    var dots = pts.map(function (p) {
+      return '<circle cx="' + p[0].toFixed(1) + '" cy="' + p[1].toFixed(1) +
+        '" r="3" fill="' + color + '"/>'; }).join("");
+    chart.innerHTML = '<svg viewBox="0 0 900 260" width="100%" height="260" role="img" aria-label="净值曲线">' +
+      grid.join("") +
+      '<polyline points="' + pts.map(function (p) {
+        return p[0].toFixed(1) + "," + p[1].toFixed(1); }).join(" ") +
+      '" fill="none" stroke="' + color + '" stroke-width="2.5" stroke-linejoin="round"/>' +
+      dots +
+      '<text x="' + pad + '" y="' + (height - 12) + '" fill="#93a4c3" font-size="11">' +
+        esc(rows[0].d) + '</text>' +
+      '<text x="' + (width - pad) + '" y="' + (height - 12) +
+        '" fill="#93a4c3" font-size="11" text-anchor="end">' +
+        esc(rows[rows.length - 1].d) + '</text>' +
+      '<text x="' + (width - pad) + '" y="' + (pad - 14) +
+        '" fill="#93a4c3" font-size="11" text-anchor="end">单位：元</text></svg>';
+    var diff = values[values.length - 1] - values[0];
+    var pct = values[0] ? diff / values[0] * 100 : 0;
+    var cls = diff >= 0 ? "up" : "down";
+    info.innerHTML = "共 <b>" + rows.length + "</b> 个快照 · " + label +
+      " · 区间净值 <span class='" + cls + "'><b>" + signed(diff) +
+      "（" + (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%）</b></span>";
+  }
+
+  function go(s, e, useDefault) {
+    var u = new URL(location.href);
+    if (useDefault) { u.searchParams.delete("start"); u.searchParams.delete("end"); }
+    else { u.searchParams.set("start", s); u.searchParams.set("end", e); }
+    location.replace(u.toString());
+  }
+  function normalized(a, b) {
+    if (!a && !b) return null;
+    if (!b) b = LATEST;
+    if (!a) a = minusDays(b, 30);
+    if (a > b) { var t = a; a = b; b = t; }
+    return [a, b];
+  }
+
+  var p = new URLSearchParams(location.search);
+  var picked = normalized(p.get("start") || "", p.get("end") || "");
+  var s = picked ? picked[0] : DEF_START, e = picked ? picked[1] : LATEST;
+  render(s, e);
+  var range = s + "|" + e;
+  Array.prototype.forEach.call(document.querySelectorAll("[data-range]"), function (btn) {
+    var r = btn.getAttribute("data-range");
+    var target = r === "1m" ? DEF_START + "|" + LATEST :
+      r === "3m" ? START_3M + "|" + LATEST : EARLIEST + "|" + LATEST;
+    if (target === range) btn.classList.add("active");
+    btn.addEventListener("click", function () {
+      if (r === "1m") go("", "", true);
+      else go(target.split("|")[0], target.split("|")[1], false);
+    });
+  });
+  document.getElementById("eq-apply").addEventListener("click", function () {
+    var n = normalized(startEl.value, endEl.value);
+    if (!n) go("", "", true); else go(n[0], n[1], false);
+  });
+})();
+</script>"""
+    return (tmpl
+            .replace("__SNAPS__", raw)
+            .replace("__DEFAULT_START__", default_start)
+            .replace("__START_3M__", start_3m)
+            .replace("__EARLIEST__", earliest)
+            .replace("__LATEST__", latest))
 
 
 def _positions_table(rows: list[dict]) -> str:
@@ -458,7 +606,34 @@ def build(account_name: str, market=None) -> Path:
     acc = data["account"]
     view = data["view"]
     snapshots = data["snapshots"]
+    snapshots_all = data.get("snapshots_all") or snapshots
     latest = snapshots[0] if snapshots else None
+    # 净值曲线区间：默认最新一个月（以最新快照日为锚往前 30 天）
+    all_sorted = sorted(snapshots_all, key=lambda s: s["trade_date"])
+    earliest_day = str(all_sorted[0]["trade_date"]) if all_sorted else ""
+    latest_day = str(all_sorted[-1]["trade_date"]) if all_sorted else ""
+    anchor = date.fromisoformat(latest_day) if latest_day else datetime.now(TZ).date()
+    default_start = (anchor - timedelta(days=30)).isoformat()
+    start_3m = (anchor - timedelta(days=90)).isoformat()
+    default_rows = [s for s in all_sorted if default_start <= str(s["trade_date"]) <= latest_day]
+    equity_script = _equity_script(
+        all_sorted, default_start=default_start, start_3m=start_3m,
+        earliest=earliest_day, latest=latest_day,
+    )
+    equity_controls = f"""
+    <div class="range-bar">
+      <label for="eq-start">开始</label>
+      <input type="date" id="eq-start" min="{_esc(earliest_day)}" max="{_esc(latest_day)}">
+      <label for="eq-end">结束</label>
+      <input type="date" id="eq-end" min="{_esc(earliest_day)}" max="{_esc(latest_day)}">
+      <button class="btn" id="eq-apply" type="button">应用</button>
+      <button class="btn" data-range="1m" type="button">近 1 月</button>
+      <button class="btn" data-range="3m" type="button">近 3 月</button>
+      <button class="btn" data-range="all" type="button">全部</button>
+    </div>
+    <div id="eq-chart">{_equity_svg(default_rows)}</div>
+    <div class="range-info" id="eq-info">共 <b>{len(default_rows)}</b> 个快照 · {_esc(default_start)} ~ {_esc(latest_day)}</div>
+    """
     state = session_state()
     generated = datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S")
     plan = data.get("plan") or {}
@@ -569,8 +744,8 @@ def build(account_name: str, market=None) -> Path:
 
   <div class="grid">
     <div class="panel">
-      <h2>净值曲线 <span class="hint">来自每日快照</span></h2>
-      {_equity_svg(snapshots)}
+      <h2>净值曲线 <span class="hint">来自每日快照 · 可选开始/结束日期，不选默认最新一个月</span></h2>
+      {equity_controls}
     </div>
     <div class="panel">
       <h2>今日概览</h2>
@@ -622,6 +797,7 @@ def build(account_name: str, market=None) -> Path:
     数据源：本地 SQLite（{_esc(acc["name"])}）+ 东方财富公开行情（失败时腾讯快照/日 K 回退）。仅为模拟盘，不构成投资建议。<br>
     刷新逻辑：papertrader tick 每 30 分钟写库并重写本页；浏览器每 30 秒重新加载。若数据时点未变，说明最近一次 tick 还没跑或非交易时段。
   </div>
+{equity_script}
 </body>
 </html>
 """

@@ -1,9 +1,9 @@
 {
   "repo": "KimigaiiWuyi/SayuStock",
   "branch": "main",
-  "last_seen_sha": "25395d3285c6",
-  "last_seen_date": "2026-11-26T07:25:34Z",
-  "last_checked_at": "2026-12-07T09:05:00+08:00",
+  "last_seen_sha": "a4bbb509371b",
+  "last_seen_date": "2026-12-11T02:32:50Z",
+  "last_checked_at": "2026-12-14T09:33:00+08:00",
   "watch_paths": [
     "SayuStock/stock_papertrade",
     "SayuStock/stock_agent",
@@ -23,11 +23,11 @@
     "p3_note": "P1b 于 2026-11-26 打开开关后生效（agent trail / auto_trail_stops）"
   },
   "upstream_head": {
-    "sha": "25395d3285c6",
-    "date": "2026-11-26T07:25:34Z",
-    "checked_at": "2026-12-07T09:05:00+08:00",
-    "title": "优化多日分时数据覆盖与腾讯源解析，增强东方财富请求重试",
-    "watch_paths_touched": false,
-    "note": "只改行情适配层（intraday/tencent/eastmoney 重试），未触及 papertrade/agent/macro/papertrade_models，对本地策略无影响。2026-12-07 周检复核：repo head 仍为 25395d3285c6，watch 路径零新提交。"
+    "sha": "a4bbb509371b",
+    "date": "2026-12-11T02:32:50Z",
+    "checked_at": "2026-12-14T09:33:00+08:00",
+    "title": "修复渲染宽度",
+    "watch_paths_touched": true,
+    "note": "2026-12-14 周检：基线 25395d3285c6 → a4bbb509371b 共 10 个 watch 路径提交（12-08 ~ 12-11）。经确认全部不同步：c944ec04（播报路由/轮次隔离）依赖 gsuid_core Event/WS_BOT_ID，本地无对应物；1a4a3b78 仅策略描述措辞与 match_keywords，评分/撮合/风控/计划字段未动；其余 8 个为买卖点/汇总/热力图等展示统计层，属可选移植。已核 matcher.py / trade_executor.py / strategy.py / candidate_pool.py 最近提交均早于旧基线，撮合执行路径零改动。用户 2026-12-14 决定：只报告不同步，基线推进到 a4bbb509371b。"
   }
 }
