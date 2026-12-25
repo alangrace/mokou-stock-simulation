@@ -151,7 +151,9 @@ python3.12 -m papertrader.cli plan-load --file plans/entry-20261118-defensive.js
   ↓
 交易时段守卫（非交易时段只写挂起决策）
   ↓
-持仓退出：计划止损 / 计划止盈 / 技术评分破坏 / T+1
+持仓退出：模式硬止损 / 回撤熔断 / 计划止损 / 达目标 99.5% 落袋 / 策略层止盈 / 评分破坏 / T+1
+  ↓
+自动计划修订：trail_stop / macro_tighten / take_adjust（档位决定逐票止盈目标）
   ↓
 候选入场：计划阈值 + 站上 MA20 + RSI 区间 + 涨跌停 + 行业上限 + 单轮名额
   ↓

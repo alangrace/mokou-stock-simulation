@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
 
-from . import ledger, notify, planner, pool, regime as regime_mod, rules
+from . import ledger, notify, planner, plan_revision, pool, regime as regime_mod, rules
 from .calendar import SessionState, ensure_tz, session_state
 from .config import TZ
 from .indicators import compute
@@ -260,6 +260,27 @@ def run_once(
     daily_count = ledger.daily_trade_count(account_id, day)
     risk = plan["risk"]
 
+    # 对齐上游 Phase 顺序：先查账户/宏观定档 → 先审持仓退出 → 再看候选入场
+    # 档位按实时数据解析（指数 + 当日快照 + 防抖/高危约束），计划档位只做兜底
+    regime_info = regime_mod.resolve(
+        account_id,
+        plan=plan,
+        index_ctx=index_ctx,
+        today=day,
+        persist=execute and not replay,
+    )
+    macro_regime = str(regime_info["regime"])
+    cap_total, cap_single = regime_mod.CAPS.get(macro_regime, (1.0, 1.0))
+    eff_total = min(float(risk.get("max_total_exposure_pct", 1.0)), cap_total)
+    eff_single = min(float(risk.get("max_single_pct", 1.0)), cap_single)
+    equity = float(ledger.get_account_by_id(account_id)["cash"])
+    positions_now = ledger.positions(account_id)
+    for p in positions_now:
+        q = quotes.get(str(p["code"])) or {}
+        equity += float(q.get("price") or p.get("last_price") or p["avg_cost"]) * int(p["qty"])
+    initial_cash = float(risk.get("initial_cash") or 1_000_000.0)
+    total_pnl_pct = (equity - initial_cash) / initial_cash if initial_cash > 0 else 0.0
+
     def emit(text: str) -> None:
         prefix = "[回放] " if replay else ""
         ledger.broadcast(account_id, prefix + text)
@@ -321,6 +342,9 @@ def run_once(
         signal = planner.exit_signal(
             position=pos, quote=quote, score=score, today=today,
             buys_today=buys_today, plan=plan,
+            ind=ind, macro_regime=macro_regime,
+            mode=str(account.get("mode", "balanced")),
+            total_pnl_pct=total_pnl_pct,
         )
         if signal["action"] != "sell":
             decide(
@@ -354,7 +378,8 @@ def run_once(
         try:
             fill = ledger.record_fill(
                 account_id=account_id, code=code, name=str(pos.get("name") or ""),
-                side="sell", price=float(quote["price"]), qty=int(pos["qty"]),
+                side="sell", price=float(quote["price"]),
+                qty=int(signal.get("qty") or pos["qty"]),
                 reason=signal["reason"],
                 snapshot={"plan_stop_price": pos.get("plan_stop_price"), "plan_stop_pct": pos.get("plan_stop_pct"),
                           "plan_take_price": pos.get("plan_take_price"), "trigger": signal["trigger"],
@@ -387,24 +412,6 @@ def run_once(
         sector = sector_of.get(held_code, "")
         if sector:
             held_sectors[sector] = held_sectors.get(sector, 0) + 1
-    # 档位按实时数据解析（指数 + 当日快照 + 防抖/高危约束），计划档位只做兜底
-    regime_info = regime_mod.resolve(
-        account_id,
-        plan=plan,
-        index_ctx=index_ctx,
-        today=day,
-        persist=execute and not replay,
-    )
-    macro_regime = str(regime_info["regime"])
-    cap_total, cap_single = regime_mod.CAPS.get(macro_regime, (1.0, 1.0))
-    eff_total = min(float(risk.get("max_total_exposure_pct", 1.0)), cap_total)
-    eff_single = min(float(risk.get("max_single_pct", 1.0)), cap_single)
-    equity = float(ledger.get_account_by_id(account_id)["cash"])
-    positions_now = ledger.positions(account_id)
-    for p in positions_now:
-        q = quotes.get(str(p["code"])) or {}
-        equity += float(q.get("price") or p.get("last_price") or p["avg_cost"]) * int(p["qty"])
-
     max_entries = int(plan["entry"].get("max_candidates_per_round", 3))
     entries_this_round = 0
     ranked: list[tuple[float, dict]] = []
@@ -469,6 +476,7 @@ def run_once(
         snapshot = planner.snapshot_for_buy(
             plan, candidate, ind, quote, qty, score,
             macro_regime=macro_regime,
+            mode=str(account.get("mode", "balanced")),
             macro_note=(
                 f"{plan['macro']['note']}｜实时定档：指数 {index_ctx.get('price', '—')}"
                 f" MA20 {index_ctx.get('ma20', '—')} MA60 {index_ctx.get('ma60', '—')}"
@@ -529,6 +537,29 @@ def run_once(
         )
         if len(held) >= int(risk.get("max_positions", 6)):
             break
+
+    # ============ 3) 自动计划修订（对齐上游 Phase 1.6 第三步） ============
+    # trail_stop（浮盈保护）/ macro_tighten（档位收紧下调止盈）/ take_adjust（突破上调）
+    # 只在真实执行且开关打开时写库；全部过 plan_revision.evaluate 的冷却/台阶/方向硬闸。
+    if execute and not replay and plan_revision.agent_trading_enabled():
+        try:
+            revisions = plan_revision.auto_revisions(
+                account_id=account_id,
+                plan=plan,
+                quotes=quotes,
+                indicators=indicators,
+                macro_regime=macro_regime,
+                mode=str(account.get("mode", "balanced")),
+                now=when,
+            )
+        except Exception as exc:  # noqa: BLE001 - 修订失败不应影响本轮成交
+            result.errors.append(f"自动计划修订异常: {type(exc).__name__}: {exc}")
+            revisions = []
+        for rev in revisions:
+            emit(
+                f"计划修订[{rev['revision_type']}] {rev['code']} {rev['name']} "
+                f"止盈 {rev['old_take']} → {rev['new_take']}｜{rev['reason']}"
+            )
 
     fresh_account = ledger.get_account_by_id(account_id)
     assert fresh_account is not None

@@ -78,7 +78,7 @@
   "risk": {
     "initial_cash": 1000000,
     "max_total_exposure_pct": 0.8,
-    "max_single_pct": 0.1,
+    "max_single_pct": 0.15,
     "max_positions": 10,
     "min_cash_pct": 0.1,
     "max_daily_trades": 12,
@@ -93,10 +93,40 @@
     "max_rsi6": 75,
     "max_change_pct": 7,
     "stop_pct": -0.06,
-    "take_pct": 0.12
+    "take_pct": 0.1
   },
   "exit": {
-    "score_exit": -0.45
+    "score_exit": -0.45,
+    "macro_stop_pct": {
+      "进攻": -0.08,
+      "中性": -0.06,
+      "防御": -0.05
+    },
+    "macro_take_pct": {
+      "进攻": 0.12,
+      "中性": 0.1,
+      "防御": 0.06
+    },
+    "atr_neutral": 0.03,
+    "atr_stop_scale": 0.5,
+    "atr_take_scale": 1.0,
+    "score_take_tilt": 0.02,
+    "min_stop_pct": -0.12,
+    "max_stop_pct": -0.03,
+    "min_take_pct": 0.04,
+    "max_take_pct": 0.2,
+    "near_take_ratio": 0.995,
+    "near_take_pos20": 0.9,
+    "near_take_rsi6": 75.0,
+    "take_full_pct": 0.5,
+    "take_half_pct": 0.3,
+    "strong_sell_score": -0.3,
+    "mode_stop_pct": {
+      "conservative": -0.05,
+      "balanced": -0.08,
+      "aggressive": -0.12
+    },
+    "max_drawdown_pct": -0.2
   },
   "universe": [
     {

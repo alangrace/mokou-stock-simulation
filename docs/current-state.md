@@ -273,5 +273,13 @@ python3.12 -m papertrader.cli pool list    # 查看三层候选池
   - 同步改：`plan.py` 默认值、`proposal.py` / `dashboard.py` 缺省值、`README.md` 示例。
   - 测试 88 → **89**（新增 `test_plan_max_per_sector_two_allows_two` 守住两者一致）。
 - 下一步：观察 1~2 周 P3 成交质量；确认是否调整 Agent 配额或止盈止损策略。
+- 2026-12-25 14:30 按用户要求「直接对齐上游」重构止盈/止损与退出逻辑（上游对照 e513b64d / 975ae0a5，用户 2026-12-25 授权改全部阈值、交易逻辑、计划文件与 risk 上限）：
+  - 新增 `papertrader/exit_policy.py`：逐票计划基准（进攻 +12% / 中性 +10% / 防御 +6% 止盈，对应 -8%/-6%/-5% 止损）+ ATR 波动调节 + 评分微调 + 夹紧区间 + 宏观/技术证据清单；
+  - `planner.snapshot_for_buy` 不再写死 `entry.take_pct`，改由 `exit_policy.plan_for_entry` 依本轮档位逐票生成，并把依据写进 `plan_notes`；计划里显式且与 entry 默认值不同的逐票覆盖仍优先；
+  - `planner.exit_signal` 扩成上游「风控优先」顺序：T+1 → 计划止损价/幅度 → 模式硬止损底线 → 总回撤熔断 → +50% 全平 / +30% 卖一半（返回 `qty` 支持部分卖出）→ 计划止盈 → **达目标 99.5% 且宏观+技术证据成立时「未触计划但覆盖」落袋** → 强卖评分 -0.30 → score_exit -0.45；
+  - `engine.run_once` 宏观定档提前到持仓退出之前（上游 Phase 顺序），卖出按 `signal.qty`，并新增第 3 段自动计划修订（trail_stop / macro_tighten / take_adjust，全部过 evaluate 的 20h 冷却/2% 台阶/方向硬闸，写 hold 决策 + agent_run + 播报）；`cli tick` 不再单独扫一遍 trail；
+  - 计划文件：`risk.max_single_pct` 0.10 → **0.15**（与进攻档 15% 统一，档位仍压到中性 10%/防御 5%）；`entry.take_pct` 0.12 → 0.10 兜底；`exit` 段补齐全部新阈值；`plan.validate_plan` 加默认与范围校验；
+  - 实测对齐效果：14:37 tick 对 10 只持仓全部执行 `macro_tighten`，止盈从 +12% 下调到本档 +6%（如海康威视 39.01 → 36.929）；下一轮 tick 以「触发原止盈36.93(成交36.82,达目标99.7%)落袋：宏观:防御…；日线 20 日区间分位 0.960 高位；RSI6=100 超买｜浮盈 5.69%」卖出海康威视 2800 股，已实现 +5,470.30——与上游「不到 6% 就止盈」的播报格式/判定一致；
+  - 测试 94 → **110**（新增 `tests/test_exit_alignment.py` 16 条：逐票档位/ATR/评分/覆盖、99.5% 容差与证据、策略层半仓/全平、模式硬止损、回撤熔断、强卖、T+1、自动 macro_tighten 与冷却）；`unittest discover -s tests` 全绿。
 - 15:05 发布依赖 Harness 运行；要每天必推需加 launchd/cron。
 - 公开仓库隐私风险未处理；如不能接受，改私有/脱敏。

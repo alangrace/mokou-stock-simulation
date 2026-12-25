@@ -414,16 +414,8 @@ def cmd_tick(args) -> int:
                 f"成交 {side} {t['code']} {t['qty']} 股 @{t['price']:.3f} "
                 f"费用 {t['fee']:.2f} 已实现 {t['realized_pnl']:+.2f}"
             )
-        if plan_revision.agent_trading_enabled():
-            trails = plan_revision.auto_trail_stops(args.account, dry_run=False)
-            applied = [t for t in trails if t["result"].get("applied")]
-            blocked = [t for t in trails if not t["result"]["ok"]]
-            if trails:
-                print(f"自动移动止损：候选 {len(trails)} 只，写入 {len(applied)} 只，拒绝 {len(blocked)} 只")
-            for item in trails:
-                pick, res = item["pick"], item["result"]
-                tag = "已写入" if res.get("applied") else "拒绝"
-                print(f"  止损 {tag} {pick['code']} {pick['name']} {pick['old_stop']} → {pick['new_stop']}｜{res['reason']}")
+        # 自动计划修订（trail_stop / macro_tighten / take_adjust）已在 run_once 内执行，
+        # 结果写 hold 决策审计 + agent_run + 播报，这里不再重复扫一遍。
         from . import backfill as backfill_mod
 
         missing = backfill_mod.missing_days(int(result.account_id))

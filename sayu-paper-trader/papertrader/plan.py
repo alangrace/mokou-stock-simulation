@@ -85,6 +85,7 @@ def validate_plan(raw: dict) -> dict:
 
     raw.setdefault("exit", {})
     raw.setdefault("risk", {})
+    exit_cfg = raw["exit"]
     raw["risk"].setdefault("initial_cash", 1_000_000.0)
     raw["risk"].setdefault("max_drawdown_pct", -0.20)
     raw["risk"].setdefault("max_daily_trades", 12)
@@ -94,7 +95,22 @@ def validate_plan(raw: dict) -> dict:
     raw["entry"].setdefault("max_rsi6", 72.0)
     raw["entry"].setdefault("max_change_pct", 7.0)
     raw["entry"].setdefault("max_per_sector", 2)
-    raw["exit"].setdefault("score_exit", -0.45)
+    # 对齐上游：逐票计划基准 + 退出/落袋层（详见 exit_policy.DEFAULT_EXIT）
+    exit_cfg.setdefault("macro_stop_pct", {"进攻": -0.08, "中性": -0.06, "防御": -0.05})
+    exit_cfg.setdefault("macro_take_pct", {"进攻": 0.12, "中性": 0.10, "防御": 0.06})
+    exit_cfg.setdefault("near_take_ratio", 0.995)
+    exit_cfg.setdefault("take_full_pct", 0.50)
+    exit_cfg.setdefault("take_half_pct", 0.30)
+    exit_cfg.setdefault("strong_sell_score", -0.30)
+    exit_cfg.setdefault("score_exit", -0.45)
+    exit_cfg.setdefault("mode_stop_pct", {"conservative": -0.05, "balanced": -0.08, "aggressive": -0.12})
+    exit_cfg.setdefault("max_drawdown_pct", float(raw["risk"]["max_drawdown_pct"]))
+    if not (0 < float(exit_cfg["near_take_ratio"]) <= 1):
+        errors.append("exit.near_take_ratio 必须在 (0, 1]")
+    if float(exit_cfg["take_half_pct"]) >= float(exit_cfg["take_full_pct"]):
+        errors.append("exit.take_half_pct 必须小于 take_full_pct")
+    if errors:
+        raise PlanError("计划校验失败：\n- " + "\n- ".join(errors))
     for item in universe:
         item.setdefault("weight", 1.0)
         item.setdefault("stop_pct", entry["stop_pct"])

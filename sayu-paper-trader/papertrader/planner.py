@@ -12,7 +12,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any
 
-from . import rules
+from . import exit_policy, rules
 from .calendar import SessionState
 
 
@@ -155,8 +155,18 @@ def exit_signal(
     today: date,
     buys_today: list[tuple[str, int]],
     plan: dict,
+    ind: dict | None = None,
+    macro_regime: str | None = None,
+    mode: str = "balanced",
+    total_pnl_pct: float | None = None,
 ) -> dict:
-    """返回 {action, reason, trigger, blocked_by}。action 为 sell / hold。"""
+    """返回 {action, reason, trigger, blocked_by, qty?}。action 为 sell / hold。
+
+    对齐上游 Phase 1.6 / strategy.decide_action：风控优先（止损 → 模式硬底线 →
+    回撤熔断 → 策略层止盈 → 计划止盈/近目标落袋 → 强卖/评分退出）。
+    ``qty`` 存在时表示**部分卖出**（上游 +30% 卖一半）。
+    """
+    cfg = exit_policy.exit_config(plan)
     code = position["code"]
     price = float(quote.get("price") or 0)
     avg = float(position["avg_cost"])
@@ -165,6 +175,13 @@ def exit_signal(
     stop_price = position.get("plan_stop_price")
     stop_pct = position.get("plan_stop_pct")
     take_price = position.get("plan_take_price")
+    qty_all = int(position.get("qty") or 0)
+
+    def sell(reason: str, trigger: str, qty: int | None = None) -> dict:
+        return {
+            "action": "sell", "reason": reason, "trigger": trigger,
+            "blocked_by": "", "qty": qty if qty is not None else qty_all,
+        }
 
     if price <= 0:
         return {"action": "hold", "reason": "无有效报价，暂不动作", "trigger": "", "blocked_by": "no_quote"}
@@ -176,39 +193,59 @@ def exit_signal(
             "blocked_by": "t_plus_1",
         }
     if stop_price and price <= float(stop_price):
-        return {
-            "action": "sell",
-            "reason": f"触发计划止损价 {float(stop_price):.2f}（现价 {price:.2f}，浮亏 {change:.2%}）",
-            "trigger": "stop_price",
-            "blocked_by": "",
-        }
+        return sell(f"触发计划止损价 {float(stop_price):.2f}（现价 {price:.2f}，浮亏 {change:.2%}）", "stop_price")
     if stop_pct is not None and change <= float(stop_pct):
-        return {
-            "action": "sell",
-            "reason": f"触发计划止损幅度 {float(stop_pct):.2%}（现浮亏 {change:.2%}）",
-            "trigger": "stop_pct",
-            "blocked_by": "",
-        }
-    if take_price and price >= float(take_price):
-        return {
-            "action": "sell",
-            "reason": f"触发计划止盈价 {float(take_price):.2f}（现价 {price:.2f}，浮盈 {change:.2%}）",
-            "trigger": "take_price",
-            "blocked_by": "",
-        }
-    score_exit = float(plan.get("exit", {}).get("score_exit", -0.45))
+        return sell(f"触发计划止损幅度 {float(stop_pct):.2%}（现浮亏 {change:.2%}）", "stop_pct")
+
+    # 模式默认止损：不得更松的硬底线（上游 Phase 1.6 / MODE_RULES.stop_loss）
+    mode_stop = exit_policy.hard_stop_pct(plan, mode)
+    if change <= mode_stop:
+        return sell(
+            f"未触计划但因模式硬止损覆盖：浮亏 {change:.2%} ≤ {mode} {mode_stop:.0%}"
+            f"（原计划止损 {float(stop_pct or 0):.2%}）",
+            "mode_stop_loss",
+        )
+    # 总回撤熔断（上游 decide_action 风控优先于一切）
+    if total_pnl_pct is not None and total_pnl_pct <= float(cfg["max_drawdown_pct"]):
+        return sell(
+            f"未触计划但因总回撤熔断覆盖：累计 {total_pnl_pct:.2%} ≤ {float(cfg['max_drawdown_pct']):.0%}",
+            "drawdown_breaker",
+        )
+    # 策略层强制止盈：+50% 全平 / +30% 卖一半
+    if change >= float(cfg["take_full_pct"]):
+        return sell(f"💰 策略止盈全平（浮盈 {change:.1%} ≥ {float(cfg['take_full_pct']):.0%}）", "strategy_take_full")
+    if change >= float(cfg["take_half_pct"]) and exit_policy.half_qty(qty_all) >= 100:
+        return sell(
+            f"💰 策略止盈一半（浮盈 {change:.1%} ≥ {float(cfg['take_half_pct']):.0%}）",
+            "strategy_take_half", exit_policy.half_qty(qty_all),
+        )
+
+    # 计划止盈：达目标 99.5% 且有宏观+技术证据即可提前落袋（上游「未触计划但因…覆盖」）
+    evidence = exit_policy.near_take_evidence(ind, quote, score, macro_regime, plan)
+    near_ratio = float(cfg["near_take_ratio"])
+    if take_price:
+        tp = float(take_price)
+        if price >= tp:
+            return sell(f"触发原止盈 {tp:.2f}（成交 {price:.2f}，浮盈 {change:.2%}）", "take_price")
+        if 0 < near_ratio <= 1 and price >= tp * near_ratio and evidence:
+            return sell(
+                f"触发原止盈{tp:.2f}(成交{price:.2f},达目标{price / tp:.1%})落袋："
+                + "；".join(evidence) + f"｜浮盈 {change:.2%}",
+                "take_near",
+            )
+
+    strong_sell = float(cfg["strong_sell_score"])
+    if score <= strong_sell:
+        return sell(f"📉 强卖信号（score={score:.2f} ≤ {strong_sell:.2f}）", "strong_sell")
+    score_exit = float(cfg["score_exit"])
     if score <= score_exit:
-        return {
-            "action": "sell",
-            "reason": f"技术评分 {score:.2f} ≤ 退出阈值 {score_exit:.2f}，趋势破坏",
-            "trigger": "score_exit",
-            "blocked_by": "",
-        }
+        return sell(f"技术评分 {score:.2f} ≤ 退出阈值 {score_exit:.2f}，趋势破坏", "score_exit")
     return {
         "action": "hold",
         "reason": (
             f"持有：现价 {price:.2f} / 成本 {avg:.2f}（{change:+.2%}），"
-            f"距止损 {float(stop_price):.2f}、距止盈 {float(take_price):.2f}" if stop_price and take_price
+            f"距止损 {float(stop_price):.2f}、距止盈 {float(take_price):.2f}"
+            f"（达目标 {price / float(take_price):.1%}）" if stop_price and take_price
             else f"持有：现价 {price:.2f} / 成本 {avg:.2f}（{change:+.2%}）"
         ),
         "trigger": "",
@@ -253,13 +290,15 @@ def snapshot_for_buy(
     *,
     macro_regime: str | None = None,
     macro_note: str | None = None,
+    mode: str = "balanced",
 ) -> dict:
     """买点快照。macro_regime 传本轮实时解析出的档位（缺省回退计划档位）。"""
     entry = plan["entry"]
     price = float(quote["price"])
-    # 轮动层候选没有个性化止损/止盈，回退到计划默认值（None 也要能回落）
-    stop_pct = float(candidate.get("stop_pct") or entry["stop_pct"])
-    take_pct = float(candidate.get("take_pct") or entry["take_pct"])
+    # 逐票计划：宏观档位 + 波动率 + 评分决定，计划里显式覆盖的字段优先
+    stop_pct, take_pct, plan_notes = exit_policy.plan_for_entry(
+        plan, candidate, ind, quote, macro_regime or plan["macro"]["regime"], score, mode,
+    )
     return {
         "plan_entry": round(price, 4),
         "plan_stop_pct": round(stop_pct, 4),
@@ -271,6 +310,7 @@ def snapshot_for_buy(
         "macro_note": macro_note or plan["macro"]["note"],
         "score": score,
         "planned_qty": qty,
+        "plan_notes": plan_notes,
         "indicators": ind,
         "quote": quote,
     }

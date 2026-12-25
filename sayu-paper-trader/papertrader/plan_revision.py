@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import ledger, macro, plan as plan_mod, switches
+from . import exit_policy, ledger, macro, plan as plan_mod, planner, switches
 from .config import TZ
 from .market import MarketClient, MarketError
 
@@ -411,3 +411,143 @@ def auto_trail_stops(
         results.append({"pick": pick, "result": result})
     return results
 
+
+# ============================================================
+# 自动计划修订（tick 内执行，对齐上游 Phase 1.6 第三步）
+# ============================================================
+AUTO_TAKE_ADJUST_RAISE = 0.10      # 单次上调 10%（硬闸上限 20%）
+AUTO_TAKE_ADJUST_SCORE = 0.30      # 突破需要的技术评分
+AUTO_TAKE_ADJUST_POS20 = 0.85      # 日线区间高位
+
+
+def _revision_payload(
+    position: dict,
+    plan: dict,
+    price: float,
+    ind: dict,
+    score: float,
+    macro_regime: str,
+    mode: str,
+) -> dict | None:
+    """按风控优先级挑一个修订提议；返回 None 表示本轮不动（对应上游 >95% 心跳不改计划）。"""
+    avg = float(position.get("avg_cost") or 0.0)
+    old_stop = _num(position.get("plan_stop_price"))
+    old_take = _num(position.get("plan_take_price"))
+    if avg <= 0 or old_stop is None or old_take is None or price <= 0:
+        return None
+    profit = price / avg - 1.0
+
+    # 1) trail_stop：浮盈 ≥8%，止损上移到现价下方 3%
+    if profit >= AUTO_TRAIL_PROFIT:
+        new_stop = round(price * (1.0 - AUTO_TRAIL_KEEP), 3)
+        if (
+            (new_stop - old_stop) / old_stop >= AUTO_TRAIL_MIN_STEP
+            and new_stop < price
+            and new_stop >= avg * (1.0 + exit_policy.hard_stop_pct(plan, mode)) - 1e-6
+        ):
+            return {
+                "code": str(position["code"]),
+                "revision_type": "trail_stop",
+                "plan_stop_price": new_stop,
+                "reason": f"自动移动止损：浮盈 {profit:.1%}，止损 {old_stop} → {new_stop}",
+            }
+
+    # 2) macro_tighten：档位收紧时把过高的止盈目标下调到本档基准
+    if macro_regime in ("中性", "防御"):
+        target_take = round(avg * (1.0 + exit_policy.target_take_pct(plan, macro_regime)), 3)
+        if (
+            target_take > price
+            and (old_take - target_take) / old_take >= MIN_STEP
+        ):
+            return {
+                "code": str(position["code"]),
+                "revision_type": "macro_tighten",
+                "plan_take_price": target_take,
+                "macro_regime": macro_regime,
+                "reason": (
+                    f"宏观档位 {macro_regime}，止盈目标按本档基准下调到 "
+                    f"{exit_policy.target_take_pct(plan, macro_regime):.1%}：{old_take} → {target_take}"
+                ),
+            }
+
+    # 3) take_adjust：放量有效突破 + 高位技术证据，且距原止盈 ≥2%
+    pos20 = _num(ind.get("pos_20d"))
+    if (
+        score >= AUTO_TAKE_ADJUST_SCORE
+        and ind.get("above_ma20")
+        and pos20 is not None and pos20 >= AUTO_TAKE_ADJUST_POS20
+        and old_take / price - 1.0 >= TAKE_NEAR
+    ):
+        new_take = round(old_take * (1.0 + AUTO_TAKE_ADJUST_RAISE), 3)
+        if new_take > price and (new_take - old_take) / old_take <= TAKE_MAX_RAISE:
+            return {
+                "code": str(position["code"]),
+                "revision_type": "take_adjust",
+                "plan_take_price": new_take,
+                "evidence": (
+                    f"评分 {score:+.2f}、站上 MA20、20 日区间分位 {pos20:.2f}，"
+                    f"突破原结构且距原止盈 {old_take / price - 1.0:.1%}"
+                ),
+                "reason": f"有效突破上调止盈：{old_take} → {new_take}",
+            }
+    return None
+
+
+def auto_revisions(
+    *,
+    account_id: int,
+    plan: dict,
+    quotes: dict[str, dict],
+    indicators: dict[str, dict],
+    macro_regime: str,
+    mode: str = "balanced",
+    now: datetime | None = None,
+) -> list[dict]:
+    """tick 内自动修订持仓计划；写库仍受 evaluate 全部硬闸约束。
+
+    每只票每轮最多一个提议，优先级 trail_stop > macro_tighten > take_adjust；
+    冷却/台阶/方向硬闸不通过就静默跳过（这是常态，对应上游「绝大多数心跳不改计划」）。
+    """
+    moment = now or datetime.now(TZ)
+    out: list[dict] = []
+    for position in ledger.positions(account_id):
+        code = str(position["code"])
+        quote = quotes.get(code)
+        if not quote:
+            continue
+        try:
+            price = float(quote.get("price") or 0)
+        except (TypeError, ValueError):
+            continue
+        if price <= 0:
+            continue
+        ind = indicators.get(code) or {}
+        try:
+            score, _ = planner.score_candidate(ind, quote, {"code": code, "name": position.get("name")})
+        except Exception:  # noqa: BLE001 - 单票评分失败不阻塞修订
+            score = 0.0
+        payload = _revision_payload(position, plan, price, ind, score, macro_regime, mode)
+        if payload is None:
+            continue
+        try:
+            result = evaluate(position, plan, payload, price, moment, mode=mode)
+            if not result["ok"]:
+                continue
+            applied = apply_revision(account_id, position, result, note=str(payload["reason"]))
+        except Exception as exc:  # noqa: BLE001 - 单票失败不应中断整轮
+            continue
+        macro.log_agent_run(
+            account_id,
+            decision={"proposal": payload, "result": {**result, **applied}},
+            status="plan_applied",
+            started_at=moment.isoformat(timespec="seconds"),
+        )
+        out.append({
+            "code": code,
+            "name": str(position.get("name") or ""),
+            "revision_type": payload["revision_type"],
+            "old_take": result["old_plan"].get("plan_take_price"),
+            "new_take": result["new_plan"].get("plan_take_price"),
+            "reason": str(payload["reason"]),
+        })
+    return out
